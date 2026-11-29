@@ -1279,6 +1279,13 @@ static int KYTY_SYSV_ABI KernelIsTrinityMode() {
 	return Loader::SystemContentIsTrinityMode() ? 1 : 0;
 }
 
+// Whether the console has a Trinity (PS5 Pro) mode at all, independent of whether the running
+// title uses it (that is sceKernelIsTrinityMode). The target title calls it once during static
+// initialization and picks a larger set of memory budgets when it returns non-zero.
+static int KYTY_SYSV_ABI KernelHasTrinityMode() {
+	return Config::Ps5ProEnabled() ? 1 : 0;
+}
+
 static int KYTY_SYSV_ABI KernelGetOperationMode(int* mode, int* submode) {
 	*mode    = Loader::SystemContentIsTrinityMode() ? 3 : 2;
 	*submode = 0; // None
@@ -3430,6 +3437,7 @@ LIB_DEFINE(InitLibKernel_1) {
 	LIB_FUNC("959qrazPIrg", LibKernel::KernelGetProcParam);
 	LIB_FUNC("GGeRJk1XdWc", LibKernel::KernelGetProsperoCompiledSdkVersion);
 	LIB_FUNC("tU5e3f9gSiU", LibKernel::KernelIsTrinityMode);
+	LIB_FUNC("yu17wG8L5FI", LibKernel::KernelHasTrinityMode);
 	LIB_FUNC("NH6xARDOVv8", LibKernel::KernelGetOperationMode);
 	LIB_FUNC("fTx66l5iWIA", FileSystem::KernelFsync);
 	LIB_FUNC("30Rh4ixbKy4", FileSystem::KernelFsync); // sceKernelFdatasync
