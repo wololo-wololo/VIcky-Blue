@@ -106,6 +106,12 @@ Known state:
 - The black loading phase before the intro now takes about 35 s instead of about 3 min: guest
   memory unmaps no longer wait for the display flip on the GPU thread
   ([#41](https://github.com/wololo-wololo/VIcky-Blue/issues/41)).
+- The GPU thread does much less work for each frame in 3D scenes
+  ([#55](https://github.com/wololo-wololo/VIcky-Blue/issues/55)). Two parts are temporary: a
+  dispatch or draw whose pipeline is still being built is skipped (`KYTY_ASYNC_PIPELINES=0` and
+  `KYTY_ASYNC_GRAPHICS=0` wait for it), and image heap lookups that keep freeing each other's image
+  stop for the rest of the frame (`KYTY_HEAP_CHURN_MAX`, `KYTY_HEAP_DEPTH_CHURN`). Some play scenes
+  are still too dark at times.
 - Objects no longer pop in and out in the intro and the cell. Deleting an unknown voice port used to
   succeed; the title treats that success as a reason to keep only a random half, quarter or eighth
   of its scene list each frame. Fixed for
