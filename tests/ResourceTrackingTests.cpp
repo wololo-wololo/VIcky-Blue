@@ -10,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -6397,7 +6398,10 @@ void TestBoundedFormattedBufferStore() {
     memory.words[72] = count;
     memory.reads = memory.watched_reads = 0;
     memory.watched_address = memory.base + 128u;
-    Check(materialize() && snapshot.buffers.size() == std::max(1u, count),
+    // A runtime-layout table (RuntimeLayoutMinCandidates) pads its candidates to a power of two.
+    Check(materialize() &&
+              snapshot.buffers.size() == (specialization.buffers[0].runtime_layout
+                                              ? 1u + std::bit_ceil(count - 1u) : std::max(1u, count)),
           "uniform buffer table count did not refresh or left stale descriptors");
     Check(count != 0u || memory.watched_reads == 0u,
           "an empty loop probed its unreachable descriptor table");
@@ -6436,6 +6440,8 @@ void TestBoundedFormattedBufferStore() {
   // check the candidate path already emits. Any other stride or bounds mode stays refused.
   {
     memory.words[72] = 8u;
+    // 8 keys: the root and 7 candidates, padded to 8 in a runtime-layout table.
+    const auto eight_keys = [&] { return specialization.buffers[0].runtime_layout ? 9u : 8u; };
     const auto set_byte_bounds = [&](uint32_t stride, uint32_t oob,
                                      Prospero::BufferFormat format = Prospero::BufferFormat::k32UInt) {
       for (uint32_t key = 0; key < 8u; ++key) {
@@ -6446,7 +6452,8 @@ void TestBoundedFormattedBufferStore() {
       }
     };
     set_byte_bounds(1u, 3u, Prospero::BufferFormat::k8UInt);
-    Check(materialize() && snapshot.buffers.size() == 8u &&
+    Check(materialize() &&
+              snapshot.buffers.size() == eight_keys() &&
               snapshot.buffers[0].dwords[2] == lengths[0] * 4u,
           "byte-addressed formatted store candidates were refused");
     // A byte index reaches unaligned addresses, which only a one-byte format can store to; a
@@ -6461,7 +6468,7 @@ void TestBoundedFormattedBufferStore() {
     // Unsigned bytes are stored like signed bytes, with either bounds mode at a stride of one.
     for (const uint32_t oob : {0u, 3u}) {
       set_byte_bounds(1u, oob, Prospero::BufferFormat::k8UInt);
-      Check(materialize() && snapshot.buffers.size() == 8u,
+      Check(materialize() && snapshot.buffers.size() == eight_keys(),
             "UInt8 formatted store candidates were refused");
     }
     set_byte_bounds(2u, 3u, Prospero::BufferFormat::k8UInt);
@@ -6470,7 +6477,7 @@ void TestBoundedFormattedBufferStore() {
     // stride of two with record bounds, and byte bounds stay reserved for one-byte formats.
     for (const auto format : {Prospero::BufferFormat::k16UInt, Prospero::BufferFormat::k16SInt}) {
       set_byte_bounds(2u, 0u, format);
-      Check(materialize() && snapshot.buffers.size() == 8u,
+      Check(materialize() && snapshot.buffers.size() == eight_keys(),
             "16-bit integer formatted store candidates were refused");
       for (const auto [stride, oob] : std::array<std::pair<uint32_t, uint32_t>, 2>{
                {{1u, 0u}, {2u, 3u}}}) {
@@ -6484,7 +6491,7 @@ void TestBoundedFormattedBufferStore() {
              {{Prospero::BufferFormat::k8UInt, 180u}, {Prospero::BufferFormat::k8SInt, 2048u},
               {Prospero::BufferFormat::k16UInt, 12u}}}) {
       set_byte_bounds(stride, 0u, format);
-      Check(materialize() && snapshot.buffers.size() == 8u,
+      Check(materialize() && snapshot.buffers.size() == eight_keys(),
             "a store candidate in records wider than its format was refused");
     }
     set_byte_bounds(6u, 0u, Prospero::BufferFormat::k16SInt);
@@ -6501,7 +6508,7 @@ void TestBoundedFormattedBufferStore() {
           (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) << 12u) | selects;
     };
     set_rgba32(16u, Libs::Graphics::DstSel(4, 5, 6, 7));
-    Check(materialize() && snapshot.buffers.size() == 8u,
+    Check(materialize() && snapshot.buffers.size() == eight_keys(),
           "a dword store to a tight RGBA32 float record was refused");
     set_rgba32(32u, Libs::Graphics::DstSel(4, 5, 6, 7));
     Check(!materialize(), "an RGBA32 float store candidate accepted a stride it does not address");
@@ -6514,7 +6521,7 @@ void TestBoundedFormattedBufferStore() {
           (static_cast<uint32_t>(Prospero::BufferFormat::k16_16UInt) << 12u) | selects;
     };
     set_rg16(4u, Libs::Graphics::DstSel(4, 5, 0, 1));
-    Check(materialize() && snapshot.buffers.size() == 8u,
+    Check(materialize() && snapshot.buffers.size() == eight_keys(),
           "a store to a tight two-halfword unsigned record was refused");
     set_rg16(8u, Libs::Graphics::DstSel(4, 5, 0, 1));
     Check(!materialize(), "a two-halfword store candidate accepted a stride it does not address");
@@ -6527,7 +6534,7 @@ void TestBoundedFormattedBufferStore() {
           (static_cast<uint32_t>(Prospero::BufferFormat::k16_16_16_16Float) << 12u) | selects;
     };
     set_rgba16(8u, Libs::Graphics::DstSel(4, 5, 6, 7));
-    Check(materialize() && snapshot.buffers.size() == 8u,
+    Check(materialize() && snapshot.buffers.size() == eight_keys(),
           "a one-component store to a tight RGBA16 float record was refused");
     set_rgba16(16u, Libs::Graphics::DstSel(4, 5, 6, 7));
     Check(!materialize(), "an RGBA16 float store candidate accepted a stride it does not address");
@@ -6540,7 +6547,7 @@ void TestBoundedFormattedBufferStore() {
           (static_cast<uint32_t>(Prospero::BufferFormat::k32Float) << 12u) | selects;
     };
     set_f32(4u, Libs::Graphics::DstSel(4, 0, 0, 1));
-    Check(materialize() && snapshot.buffers.size() == 8u,
+    Check(materialize() && snapshot.buffers.size() == eight_keys(),
           "a store to a tight one-float record was refused");
     set_f32(8u, Libs::Graphics::DstSel(4, 0, 0, 1));
     Check(!materialize(), "a one-float store candidate accepted a stride it does not address");
@@ -6558,7 +6565,7 @@ void TestBoundedFormattedBufferStore() {
              {Prospero::BufferFormat::k8UNorm, 1u, Libs::Graphics::DstSel(4, 0, 0, 1)},
              {Prospero::BufferFormat::k32_32UInt, 8u, Libs::Graphics::DstSel(4, 5, 0, 1)}}}) {
       set_format(format, stride, selects);
-      Check(materialize() && snapshot.buffers.size() == 8u,
+      Check(materialize() && snapshot.buffers.size() == eight_keys(),
             "a store to a tight Float16, UNorm8 or two-dword unsigned record was refused");
       if (stride == 8u) {
         set_format(format, 16u, selects);
@@ -6571,7 +6578,7 @@ void TestBoundedFormattedBufferStore() {
     set_byte_bounds(4u, 0u, Prospero::BufferFormat::k32SInt);
     for (uint32_t key = 0; key < 8u; ++key) memory.words[32u + key * 4u + 3u] =
         (static_cast<uint32_t>(Prospero::BufferFormat::k32SInt) << 12u) | Libs::Graphics::DstSel(4, 0, 0, 1);
-    Check(materialize() && snapshot.buffers.size() == 8u,
+    Check(materialize() && snapshot.buffers.size() == eight_keys(),
           "a store to a tight signed 32-bit record was refused");
     for (uint32_t key = 0; key < 8u; ++key) memory.words[32u + key * 4u + 3u] =
         (static_cast<uint32_t>(Prospero::BufferFormat::k32SInt) << 12u) | Libs::Graphics::DstSel(4, 4, 0, 1);
@@ -6583,7 +6590,7 @@ void TestBoundedFormattedBufferStore() {
           (static_cast<uint32_t>(Prospero::BufferFormat::k8_8UInt) << 12u) | selects;
     };
     set_rg8(2u, Libs::Graphics::DstSel(4, 5, 0, 1));
-    Check(materialize() && snapshot.buffers.size() == 8u,
+    Check(materialize() && snapshot.buffers.size() == eight_keys(),
           "a store to a tight two-byte unsigned record was refused");
     set_rg8(4u, Libs::Graphics::DstSel(4, 5, 0, 1));
     Check(!materialize(), "a two-byte store candidate accepted a stride it does not address");
@@ -6596,7 +6603,7 @@ void TestBoundedFormattedBufferStore() {
           (static_cast<uint32_t>(Prospero::BufferFormat::k16_16_16_16UInt) << 12u) | selects;
     };
     set_rgba16u(8u, Libs::Graphics::DstSel(4, 5, 6, 7));
-    Check(materialize() && snapshot.buffers.size() == 8u,
+    Check(materialize() && snapshot.buffers.size() == eight_keys(),
           "a one-component store to a tight RGBA16 unsigned record was refused");
     set_rgba16u(16u, Libs::Graphics::DstSel(4, 5, 6, 7));
     Check(!materialize(), "an RGBA16 unsigned store candidate accepted a stride it does not address");
@@ -6606,7 +6613,7 @@ void TestBoundedFormattedBufferStore() {
     // other select pattern is still refused.
     set_byte_bounds(1u, 0u, Prospero::BufferFormat::k8UInt);
     for (uint32_t key = 0; key < 8u; ++key) memory.words[32u + key * 4u + 3u] |= 1u << 9u;
-    Check(materialize() && snapshot.buffers.size() == 8u,
+    Check(materialize() && snapshot.buffers.size() == eight_keys(),
           "a store candidate with the default alpha select was refused");
     for (const uint32_t extra : {2u << 9u, 4u << 9u, 1u << 6u, 4u << 3u}) {
       set_byte_bounds(1u, 0u, Prospero::BufferFormat::k8UInt);
@@ -7462,8 +7469,10 @@ void TestGpuSelectedFormattedRecordStore() {
   for (const uint32_t count : {0u, 6u, 0u, 6u}) {
     user_data[2] = count;
     memory.reads = 0u;
+    // A runtime-layout table pads its candidates to a power of two; the padding reads no memory.
     Check(materialize() && memory.reads == count &&
-              snapshot.buffers.size() == plan.info.buffers.size() + count,
+              snapshot.buffers.size() == plan.info.buffers.size() +
+                  (specialization.buffers[root].runtime_layout ? std::bit_ceil(count) : count),
           "exact formatted records read GPU selector bytes, row padding or stale candidates");
   }
   const auto mapping = specialization.buffers[root].indirect_mapping_offset;
@@ -7499,7 +7508,8 @@ void TestGpuSelectedFormattedRecordStore() {
   memory.watched_address = memory.base + table_offset + 5u * 592u + 448u;
   Check(materialize() && memory.watched_dwords == 3u &&
             snapshot.flattened_srt[specialization.buffers[root].indirect_mapping_offset] == 5u &&
-            snapshot.buffers.size() == plan.info.buffers.size() + 5u,
+            snapshot.buffers.size() == plan.info.buffers.size() +
+                (specialization.buffers[root].runtime_layout ? 8u : 5u),
         "partial direct V# did not zero-fill its missing format DWORD");
   user_data[1] = 592u << 16u;
   user_data[2] = 6u;
@@ -7896,7 +7906,8 @@ void TestGpuKeyedRawIndexedStore() {
       }
       Check(strides, "runtime layout words do not carry each candidate's stride");
     }
-    // A small table keeps compile-time layouts.
+    // A small table keeps compile-time layouts (100 rows: below the threshold unless a test run
+    // lowers it with KYTY_RUNTIME_LAYOUT_MIN).
     ResourceSnapshot small_snapshot;
     ResourceSpecialization small;
     Check(materialize(100u, 0u, small_snapshot, small), "small descriptor table did not specialize");
@@ -7905,7 +7916,8 @@ void TestGpuKeyedRawIndexedStore() {
     for (uint32_t i = 0; compile_time && i < small.buffers.size(); ++i)
       if (small.buffers[i].indirect_root == small_root && i != small_root)
         compile_time = (small.buffers[i].packed_stride & 0x3fffu) != 0u;
-    Check(compile_time, "small descriptor table lost its compile-time candidate layouts");
+    Check(compile_time || RuntimeLayoutMinCandidates() <= 100u,
+          "small descriptor table lost its compile-time candidate layouts");
   }
 }
 
@@ -8193,12 +8205,18 @@ void TestPackedScalarBufferSelection() {
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
-  Check(materialize() && snapshot.buffers.size() == 19u && memory.reads == 20u &&
-            memory.watched_reads == 1u && memory.watched_dwords == 256u,
+  const bool materialized = materialize();
+  // At a low KYTY_RUNTIME_LAYOUT_MIN the 18 candidates take runtime layouts: they are padded to 32
+  // (empty descriptors), and a row's stride is in runtime words, not in the specialization.
+  const bool runtime_layout = std::ranges::any_of(specialization.buffers,
+      [](const ResourceSpecialization::Buffer& buffer) { return buffer.runtime_layout; });
+  Check(materialized && snapshot.buffers.size() == (runtime_layout ? 1u + std::bit_ceil(18u) : 19u) &&
+            memory.reads == 20u && memory.watched_reads == 1u && memory.watched_dwords == 256u,
         "packed scalar lookup did not batch its read and deduplicate writable candidates");
   Check(std::ranges::find(snapshot.specialization_reads,
                          std::pair{memory.base + 0x1c0u, uint64_t{1024u}}) != snapshot.specialization_reads.end() &&
             std::ranges::all_of(snapshot.buffers, [&](const DescriptorValue& value) {
+              if (runtime_layout && value.dwords == std::array<uint32_t, 8>{}) return true; // padding
               const auto key = (value.dwords[0] - 0x100000u) / 0x10000u;
               return std::ranges::find(snapshot.specialization_reads,
                          std::pair{memory.base + 64u + key * 16u, uint64_t{16u}}) != snapshot.specialization_reads.end();
@@ -8210,7 +8228,9 @@ void TestPackedScalarBufferSelection() {
   Check(materialize() && specialization == initial && memory.reads == 20u,
         "packed table refresh changed shader specialization or repeated scalar reads");
   memory.words[17] = 8u << 16u;
-  Check(materialize() && specialization != initial, "padded record stride was not specialized");
+  Check(materialize() && (specialization != initial) != runtime_layout,
+        runtime_layout ? "a runtime-layout row stride changed the specialization"
+                       : "padded record stride was not specialized");
   memory.words[17] = 6u << 16u;
   Check(!materialize(), "indexed DWORD write accepted an unaligned record stride");
   memory.words[17] = 4u << 16u;
@@ -9971,6 +9991,12 @@ void TestMalformedMemoryKindsRejected() {
 int main() {
   // The fork's default-sampler fallback would hide the rejections these tests check.
   SetStrictSamplerTracking(true);
+  // KYTY_RUNTIME_LAYOUT_MIN=4 runs every case with the emulator's default runtime-layout threshold
+  // (the tests default to 256, where tables bake their candidates' layouts).
+  if (const char *text = std::getenv("KYTY_RUNTIME_LAYOUT_MIN"); text != nullptr && *text != 0) {
+    SetRuntimeLayoutMinCandidates(static_cast<uint32_t>(std::strtoul(text, nullptr, 10)));
+    std::cout << "runtime layouts from " << RuntimeLayoutMinCandidates() << " candidates\n";
+  }
   try {
     const auto Run = [](const char *name, auto test) {
       try {

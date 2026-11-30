@@ -74,8 +74,14 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values = {});
 // Runs the walker. flat receives the scalar reads of reachable blocks and reads, when non-null,
 // one DWORD range per guest load. False when a reachable read is unknown.
-bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
-             std::vector<std::pair<uint64_t, uint64_t>>* reads);
+bool WalkSrtWords(const ResourcePlan& plan, const SrtRuntime& runtime, uint32_t* flat,
+                  std::vector<std::pair<uint64_t, uint64_t>>* reads);
+template <typename Words>
+bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, Words& flat,
+             std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+	flat.assign(plan.srt_reads.size(), 0u);
+	return WalkSrtWords(plan, runtime, flat.data(), reads);
+}
 // Results of the last walk; false when unknown.
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);

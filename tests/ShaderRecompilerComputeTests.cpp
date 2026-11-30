@@ -14447,8 +14447,11 @@ public:
         (void)context.GetPipelineCache().GetComputeProgram(
             shaders.GetCs(), input);
         const auto &info = input.stage.module->info.info;
+        // A runtime-layout table (RuntimeLayoutMinCandidates) pads its candidates to a power of two.
         const auto root = std::ranges::find_if(info.buffers, [](const auto &buffer) {
-          return buffer.indirect_resources.size() == material_rows;
+          return buffer.indirect_resources.size() ==
+                 (buffer.runtime_layout_classes != 0u ? 1u + std::bit_ceil(material_count)
+                                                      : material_rows);
         });
         const auto &bindings = input.stage.module->info.bindings;
         const auto native_count = bindings.descriptor_counts[
@@ -21075,7 +21078,9 @@ public:
     }
     if (Count(Kind::FlattenedSrt) != 0) {
       flattened_buffer =
-          CreateStorageBuffer(test.name, compiled.resources.flattened_srt,
+          CreateStorageBuffer(test.name,
+                              std::vector<u32>(compiled.resources.flattened_srt.begin(),
+                                               compiled.resources.flattened_srt.end()),
                               compiled.resources.flattened_srt.size());
       flattened_info = {flattened_buffer.buffer, 0, flattened_buffer.size};
       vk::WriteDescriptorSet write{};
@@ -45256,8 +45261,12 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
         Require(test.name, "runtime zero loop bound", formatted_reads == 1u,
                 "runtime loop count must retain the GPU formatted source read");
       }
+      // A runtime-layout table (RuntimeLayoutMinCandidates) pads its candidates to a power of two.
+      const bool runtime_layout = std::ranges::any_of(compiled.program.info.buffers,
+          [](const auto &buffer) { return buffer.runtime_layout_classes != 0u; });
       Require(test.name, "finite writable descriptors",
-              compiled.resources.buffers.size() == std::max(1u, count),
+              compiled.resources.buffers.size() ==
+                  (runtime_layout ? 1u + std::bit_ceil(count - 1u) : std::max(1u, count)),
               "the bounded loop lost or overprobed a destination");
       test.storage_buffer_ranges.resize(compiled.resources.buffers.size());
       for (u32 resource = 0; resource < compiled.resources.buffers.size(); ++resource) {
@@ -51568,8 +51577,14 @@ void CheckComputeLdsLimit(VulkanHarness &vulkan) {
             input.lds_size_dwords == units * 128u &&
                 input.lds_storage == (units > limit_units),
             "compute LDS was truncated or chose backing that exceeds the device limit");
+    // New compute pipelines build on a worker (KYTY_ASYNC_PIPELINES); null means not ready yet.
+    PipelineCache::Pipeline *pipeline = nullptr;
+    for (uint32_t attempt = 0; attempt < 1000u && pipeline == nullptr; ++attempt) {
+      pipeline = cache.GetComputePipeline(input);
+      if (pipeline == nullptr) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     Require(name, "pipeline creation",
-            cache.GetComputePipeline(input).pipeline != nullptr,
+            pipeline != nullptr && pipeline->pipeline != nullptr,
             "full-size LDS shader did not create a Vulkan compute pipeline");
     if (previous_id != 0) {
       Require(name, "guest-size cache identity",
@@ -51580,6 +51595,40 @@ void CheckComputeLdsLimit(VulkanHarness &vulkan) {
     previous_units = units;
   }
   std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// A cache destroyed while a compute pipeline still builds on a worker stops the workers first and
+// destroys what they built (--async-skip-only, KYTY_ASYNC_WAIT_MS=0).
+void CheckAsyncBuildAtDestroy(VulkanHarness &vulkan) {
+  constexpr const char *name = "AsyncBuildAtDestroy";
+  std::vector<u32> code;
+  AppendVMovU32(&code, 1, 9);
+  code.push_back(EncodeDs0(0x0d)); // ds_write_b32 v0, v1
+  code.push_back(EncodeDs1(0, 1, 0));
+  AppendEnd(&code);
+  ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+      {.type = Prospero::ShaderBinaryType::kCs,
+       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+
+  GraphicContext graphics;
+  graphics.device = vulkan.Device();
+  graphics.physical_device_properties =
+      vulkan.RuntimeContext().GetPhysicalDeviceProperties();
+  HW::ComputeShaderInfo regs{};
+  regs.cs_regs.data_addr = reinterpret_cast<uint64_t>(code.data());
+  regs.cs_regs.num_thread_x = 1;
+  regs.cs_regs.num_thread_y = 1;
+  regs.cs_regs.num_thread_z = 1;
+  regs.cs_regs.wave_size = 32;
+  regs.cs_regs.lds_size = 4;
+  uint32_t mid_build = 0;
+  for (uint32_t round = 0; round < 4u; ++round) {
+    PipelineCache cache(graphics, nullptr);
+    ShaderComputeInputInfo input{};
+    cache.GetComputeProgram(regs, input);
+    mid_build += cache.GetComputePipeline(input) == nullptr ? 1u : 0u;
+  } // the cache goes out of scope here, its build queued or running
+  std::printf("[gpu]     %-32s ok (%u of 4 caches destroyed mid-build)\n", name, mid_build);
 }
 
 // The HS wave runs the fused LS and HS and the GS wave runs the TES, so VGT_SHADER_STAGES_EN
@@ -51651,7 +51700,8 @@ void CheckStableProgramIds(VulkanHarness &vulkan) {
   const auto make_code = [](u32 value) {
     std::vector<u32> code;
     AppendVMovU32(&code, 1, value);
-    code.insert(code.end(), {EncodeMubuf0(0x1c), EncodeMubuf1(1, 0, 0)});
+    // Indexed (idxen): only then does the stride make a module of its own.
+    code.insert(code.end(), {EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(1, 0, 0)});
     AppendEnd(&code);
     return code;
   };
@@ -58807,6 +58857,16 @@ int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  // Async compute pipeline builds (KYTY_ASYNC_PIPELINES) skip a dispatch whose build takes longer
+  // than KYTY_ASYNC_WAIT_MS. The cases need every dispatch, so by default they wait for each build
+  // (it still runs on a worker thread).
+  if (std::getenv("KYTY_ASYNC_WAIT_MS") == nullptr) {
+#ifdef _WIN32
+    _putenv_s("KYTY_ASYNC_WAIT_MS", "60000");
+#else
+    setenv("KYTY_ASYNC_WAIT_MS", "60000", 0);
+#endif
+  }
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
   CheckSparseIndirectGroupMasks();
@@ -58895,6 +58955,14 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderStore(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--async-skip-only") == 0) {
+    // With KYTY_ASYNC_WAIT_MS=0 each new compute pipeline is first not ready (a skipped dispatch),
+    // then ready on a later call.
+    VulkanHarness vulkan;
+    CheckComputeLdsLimit(vulkan);
+    CheckAsyncBuildAtDestroy(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--lds-limit-only") == 0) {
