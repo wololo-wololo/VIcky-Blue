@@ -363,6 +363,9 @@ function(add_gpu_blit_shader shader_name shader_file)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
+add_gpu_blit_shader(gpu_blit_fill_float gpu_blit_fill.frag -DTEXTURE=texture2D -DVECTOR=vec4)
+add_gpu_blit_shader(gpu_blit_fill_uint gpu_blit_fill.frag -DTEXTURE=utexture2D -DVECTOR=uvec4)
+add_gpu_blit_shader(gpu_blit_fill_sint gpu_blit_fill.frag -DTEXTURE=itexture2D -DVECTOR=ivec4)
 add_gpu_blit_shader(gpu_blit_atomic_shadow_r8_to_r32_2d gpu_blit_atomic_shadow.comp -DSRC_FMT=r8ui -DDST_FMT=r32ui -DTO_SHADOW=1)
 add_gpu_blit_shader(gpu_blit_atomic_shadow_r32_to_r8_2d gpu_blit_atomic_shadow.comp -DSRC_FMT=r32ui -DDST_FMT=r8ui -DVALUE_MASK=0xffu)
 add_gpu_blit_shader(gpu_blit_atomic_shadow_r16_to_r32_2d gpu_blit_atomic_shadow.comp -DSRC_FMT=r16ui -DDST_FMT=r32ui -DTO_SHADOW=1)
@@ -555,6 +558,15 @@ target_include_directories(fetch_order_tests PRIVATE ${inc_headers})
 
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
+
+add_executable(stall_report_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/StallReportTests.cpp")
+target_link_libraries(stall_report_tests common kyty_test_gtest)
+target_include_directories(stall_report_tests PRIVATE ${inc_headers})
+
+# Async job pool and image heap change index (src/common).
+add_executable(perf_helpers_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PerfHelpersTests.cpp")
+target_link_libraries(perf_helpers_tests common kyty_test_gtest)
+target_include_directories(perf_helpers_tests PRIVATE ${inc_headers})
 
 add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"

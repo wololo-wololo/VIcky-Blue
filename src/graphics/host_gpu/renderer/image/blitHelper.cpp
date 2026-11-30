@@ -10,16 +10,27 @@
 #include "gpu_blit_shaders/gpu_blit_atomic_shadow_r8_to_r32_2d_spv.h"
 #include "gpu_blit_shaders/gpu_blit_atomic_shadow_r8_to_r32_3d_spv.h"
 #include "gpu_blit_shaders/gpu_blit_color_to_ms_depth_spv.h"
+#include "gpu_blit_shaders/gpu_blit_fill_float_spv.h"
+#include "gpu_blit_shaders/gpu_blit_fill_sint_spv.h"
+#include "gpu_blit_shaders/gpu_blit_fill_uint_spv.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 
+#include <vulkan/vulkan_format_traits.hpp>
 #include <algorithm>
 #include <array>
 
 namespace Libs::Graphics {
+
+struct BlitHelper::Fill {
+	vk::Format    format = vk::Format::eUndefined;
+	VulkanImage   image;
+	vk::ImageView view     = nullptr;
+	vk::Pipeline  pipeline = nullptr;
+};
 
 BlitHelper::BlitHelper(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_graphics(graphics), m_scheduler(scheduler) {
@@ -86,6 +97,11 @@ BlitHelper::~BlitHelper() {
 	}
 	m_graphics.device.destroyPipelineLayout(m_atomic_shadow_pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_atomic_shadow_descriptor_layout, nullptr);
+	for (const auto& fill: m_fills) {
+		m_graphics.device.destroyPipeline(fill->pipeline, nullptr);
+		m_graphics.device.destroyImageView(fill->view, nullptr);
+		m_graphics.DeleteImage(fill->image);
+	}
 	for (const auto& pipeline: m_pipelines) {
 		m_graphics.device.destroyPipeline(pipeline.handle, nullptr);
 	}
@@ -155,6 +171,152 @@ vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
 	    "create color-to-MS-depth pipeline");
 	m_pipelines.push_back({key, pipeline});
 	return pipeline;
+}
+
+BlitHelper::Fill& BlitHelper::GetFill(vk::Format format) {
+	for (const auto& fill: m_fills) {
+		if (fill->format == format) {
+			return *fill;
+		}
+	}
+	auto fill    = std::make_unique<Fill>();
+	fill->format = format;
+	vk::ImageCreateInfo image {};
+	image.imageType   = vk::ImageType::e2D;
+	image.format      = format;
+	image.extent      = vk::Extent3D {1, 1, 1};
+	image.mipLevels   = 1;
+	image.arrayLayers = 1;
+	image.samples     = vk::SampleCountFlagBits::e1;
+	image.usage       = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+	if (!m_graphics.CreateImage(image, fill->image)) {
+		EXIT("failed to create a clear texel image\n");
+	}
+	vk::ImageViewCreateInfo view {};
+	view.image            = fill->image.image;
+	view.viewType         = vk::ImageViewType::e2D;
+	view.format           = format;
+	view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	RequireVulkanSuccess(m_graphics.device.createImageView(&view, nullptr, &fill->view),
+	                     "create a clear texel view");
+	const std::string_view    numeric = vk::componentNumericFormat(format, 0);
+	std::span<const uint32_t> code    = GPU_BLIT_FILL_FLOAT_SPV;
+	if (numeric == "UINT") {
+		code = GPU_BLIT_FILL_UINT_SPV;
+	} else if (numeric == "SINT") {
+		code = GPU_BLIT_FILL_SINT_SPV;
+	}
+	const auto shader = CompileSPV(code, m_graphics.device);
+
+	std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
+	stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
+	stages[0].module = m_vertex_shader;
+	stages[0].pName  = "main";
+	stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
+	stages[1].module = shader;
+	stages[1].pName  = "main";
+	vk::PipelineVertexInputStateCreateInfo   vertex_input {};
+	vk::PipelineInputAssemblyStateCreateInfo input_assembly {};
+	input_assembly.topology = vk::PrimitiveTopology::eTriangleList;
+	vk::PipelineViewportStateCreateInfo viewport {};
+	viewport.viewportCount = 1;
+	viewport.scissorCount  = 1;
+	vk::PipelineRasterizationStateCreateInfo rasterization {};
+	rasterization.lineWidth = 1.0f;
+	vk::PipelineMultisampleStateCreateInfo multisample {};
+	multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+	vk::PipelineDepthStencilStateCreateInfo depth {};
+	vk::PipelineColorBlendAttachmentState   blend {};
+	blend.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+	                       vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+	vk::PipelineColorBlendStateCreateInfo color_blend {};
+	color_blend.attachmentCount = 1;
+	color_blend.pAttachments    = &blend;
+	const std::array dynamic_states {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+	vk::PipelineDynamicStateCreateInfo dynamic {};
+	dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+	dynamic.pDynamicStates    = dynamic_states.data();
+	vk::PipelineRenderingCreateInfo rendering {};
+	rendering.colorAttachmentCount    = 1;
+	rendering.pColorAttachmentFormats = &format;
+	vk::GraphicsPipelineCreateInfo create {};
+	create.pNext               = &rendering;
+	create.stageCount          = static_cast<uint32_t>(stages.size());
+	create.pStages             = stages.data();
+	create.pVertexInputState   = &vertex_input;
+	create.pInputAssemblyState = &input_assembly;
+	create.pViewportState      = &viewport;
+	create.pRasterizationState = &rasterization;
+	create.pMultisampleState   = &multisample;
+	create.pDepthStencilState  = &depth;
+	create.pColorBlendState    = &color_blend;
+	create.pDynamicState       = &dynamic;
+	create.layout              = m_pipeline_layout;
+	RequireVulkanSuccess(
+	    m_graphics.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &fill->pipeline),
+	    "create a clear texel pipeline");
+	m_graphics.device.destroyShaderModule(shader, nullptr);
+	m_fills.push_back(std::move(fill));
+	return *m_fills.back();
+}
+
+void BlitHelper::CopyFillTexel(Image& image, vk::Format format, uint32_t level, uint32_t layer) {
+	auto& fill = GetFill(format);
+	m_scheduler.EndRendering();
+	auto command = m_scheduler.Current().Handle();
+	image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+	              command);
+	const auto transit = [&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags2 before,
+	                         vk::AccessFlags2 after) {
+		vk::ImageMemoryBarrier2 barrier {};
+		barrier.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+		barrier.srcAccessMask       = before;
+		barrier.dstStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
+		barrier.dstAccessMask       = after;
+		barrier.oldLayout           = from;
+		barrier.newLayout           = to;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image               = fill.image.image;
+		barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = 1;
+		dependency.pImageMemoryBarriers    = &barrier;
+		command.pipelineBarrier2(dependency);
+	};
+	transit(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
+	        vk::AccessFlagBits2::eMemoryRead, vk::AccessFlagBits2::eTransferWrite);
+	vk::ImageCopy copy {};
+	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, level, layer, 1};
+	copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.extent         = vk::Extent3D {1, 1, 1};
+	command.copyImage(image.backing.image, vk::ImageLayout::eTransferSrcOptimal, fill.image.image,
+	                  vk::ImageLayout::eTransferDstOptimal, 1, &copy);
+	transit(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+	        vk::AccessFlagBits2::eTransferWrite, vk::AccessFlagBits2::eShaderRead);
+}
+
+void BlitHelper::FillTarget(vk::Format format, vk::Rect2D area) {
+	auto&                   fill    = GetFill(format);
+	auto                    command = m_scheduler.Current().Handle();
+	vk::DescriptorImageInfo texel {nullptr, fill.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+	vk::WriteDescriptorSet  write {};
+	write.dstBinding      = 0;
+	write.descriptorCount = 1;
+	write.descriptorType  = vk::DescriptorType::eSampledImage;
+	write.pImageInfo      = &texel;
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_pipeline_layout, 0, 1, &write);
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics, fill.pipeline);
+	const vk::Viewport viewport {0.0f,
+	                             0.0f,
+	                             static_cast<float>(area.extent.width),
+	                             static_cast<float>(area.extent.height),
+	                             0.0f,
+	                             1.0f};
+	command.setViewport(0, 1, &viewport);
+	command.setScissor(0, 1, &area);
+	command.draw(3, 1, 0, 0);
+	m_scheduler.GetDynamicState().Invalidate();
 }
 
 void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
