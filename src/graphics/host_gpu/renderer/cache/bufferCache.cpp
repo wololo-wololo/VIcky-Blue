@@ -654,7 +654,9 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::ReadUnorderedCommands(uint64_t vaddr, uint64_t size, void* data) {
-	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size) ||
+	// Commands outside the tracked guest range (host memory, as in the PM4 unit tests) are never
+	// GPU-modified, and the tracker rejects such a range, so they are read in place.
+	if (!GuestRange {vaddr, size}.Valid() || !m_memory_tracker.IsRegionGpuModified(vaddr, size) ||
 	    !m_fetch_order.IsUnordered(m_gpu_modified_ranges, vaddr, size)) {
 		return false;
 	}
