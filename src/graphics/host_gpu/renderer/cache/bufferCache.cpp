@@ -516,6 +516,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
+		m_fetch_order.NoteMarking(m_gpu_modified_ranges, vaddr, size);
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}
@@ -650,6 +651,16 @@ void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
+}
+
+bool BufferCache::ReadUnorderedCommands(uint64_t vaddr, uint64_t size, void* data) {
+	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size) ||
+	    !m_fetch_order.IsUnordered(m_gpu_modified_ranges, vaddr, size)) {
+		return false;
+	}
+	// The backing alias stays readable while the guest pages are protected. Memory without one is
+	// read in place.
+	return LibKernel::Memory::TryReadBacking(vaddr, data, size);
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {

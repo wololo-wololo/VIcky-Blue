@@ -549,6 +549,10 @@ add_executable(slot_vector_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(slot_vector_tests PRIVATE ${inc_headers})
 
+add_executable(fetch_order_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FetchOrderTests.cpp")
+target_link_libraries(fetch_order_tests common kyty_test_gtest)
+target_include_directories(fetch_order_tests PRIVATE ${inc_headers})
+
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
 
@@ -854,6 +858,7 @@ if(BUILD_TESTING)
 	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
+	add_test(NAME fetch_order COMMAND $<TARGET_FILE:fetch_order_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
@@ -976,6 +981,7 @@ if(BUILD_TESTING)
 		image_page_table_tests
 		memory_tracker_tests
 		page_manager_tests
+		fetch_order_tests
 		build_flags_tests
 		archive_file_tests
 		trophy_system_tests

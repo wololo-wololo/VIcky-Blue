@@ -575,8 +575,125 @@ void CommandProcessor::SuspendPm4() {
 	g_current_execution->m_suspended = true;
 }
 
+namespace {
+
+// Issue 43: command fetch sees shader writes only after the guest synchronized with them (see
+// FetchOrderTracker). KYTY_CP_FETCH_ORDER=0 reads every packet in place, waiting for the GPU when a
+// page is GPU-modified, as before. KYTY_CP_FETCH_VERIFY=1 reads packets in place too, and logs
+// every packet whose guest copy differs from the bytes after that wait.
+enum class FetchOrderMode { Off, On, Verify };
+
+FetchOrderMode GetFetchOrderMode() {
+	static const auto mode = [] {
+		if (const char* value = std::getenv("KYTY_CP_FETCH_VERIFY");
+		    value != nullptr && value[0] != '\0' && value[0] != '0') {
+			return FetchOrderMode::Verify;
+		}
+		if (const char* value = std::getenv("KYTY_CP_FETCH_ORDER");
+		    value != nullptr && value[0] == '0') {
+			return FetchOrderMode::Off;
+		}
+		return FetchOrderMode::On;
+	}();
+	return mode;
+}
+
+// Custom NOP blocks (flips) span up to FLIP_PACKET_DW, and multi-draw merging looks ahead.
+constexpr uint32_t FetchCopyMinDw = Pm4::FLIP_PACKET_DW;
+
+struct FetchCopy {
+	std::vector<uint32_t> dwords;
+	uint64_t              checked    = 0;
+	uint64_t              mismatches = 0;
+};
+
+FetchCopy g_fetch_copy; // GPU thread only.
+
+// Returns the packet to decode: a copy of guest memory when command fetch need not wait for the
+// GPU, otherwise the packet in place. `available_dw` is how many dwords the handler may read.
+const uint32_t* FetchPacket(BufferCache& cache, const uint32_t* guest, uint32_t remaining_dw,
+                            uint32_t& available_dw) {
+	available_dw     = remaining_dw;
+	auto&      copy  = g_fetch_copy.dwords;
+	const auto vaddr = reinterpret_cast<uint64_t>(guest);
+	const auto read  = [&](uint32_t count) {
+		if (copy.size() < count) {
+			copy.resize(count);
+		}
+		return cache.ReadUnorderedCommands(vaddr, uint64_t {count} * 4u, copy.data());
+	};
+	uint32_t count = std::min(remaining_dw, FetchCopyMinDw);
+	if (!read(count)) {
+		// The window may reach a page with synchronized writes; the packet alone may not.
+		count = 1;
+		if (!read(count)) {
+			return guest;
+		}
+	}
+	const auto header = copy[0];
+	const auto opcode = (header >> 8u) & 0xffu;
+	const auto length = header == 0x80000000u ? 1u : Pm4::PacketSizeDw(header);
+	// Dwords the handler reads: the packet, a custom block, or a COND_EXEC with what it skips.
+	const auto needed_dw = [&] {
+		auto dwords = length;
+		if (opcode == Pm4::IT_NOP && KYTY_PM4_R(header) != Pm4::R_ZERO) {
+			dwords = std::max(dwords, std::min(remaining_dw, FetchCopyMinDw));
+		}
+		if (opcode == Pm4::IT_COND_EXEC && length >= 5u && count >= 5u) {
+			dwords = std::max(dwords, length + (copy[4] & 0x3fffu));
+		}
+		return dwords;
+	};
+	for (auto needed = needed_dw(); needed > count; needed = needed_dw()) {
+		if (needed > remaining_dw || !read(needed)) {
+			return guest;
+		}
+		count = needed;
+	}
+	if (GetFetchOrderMode() == FetchOrderMode::Verify) {
+		// Reading in place waits for the GPU and downloads the pages, as without the rule.
+		const auto compared = std::min(count, length);
+		++g_fetch_copy.checked;
+		for (uint32_t i = 0; i < compared; i++) {
+			if (copy[i] != guest[i]) {
+				if (++g_fetch_copy.mismatches <= 64) {
+					LOGF("cp fetch verify: packet at 0x%016" PRIx64 " dword %" PRIu32
+					     " is 0x%08" PRIx32 " in guest memory, 0x%08" PRIx32
+					     " after the GPU wait\n",
+					     vaddr, i, copy[i], guest[i]);
+				}
+				break;
+			}
+		}
+		if ((g_fetch_copy.checked & 0xffffu) == 0) {
+			LOGF("cp fetch verify: %" PRIu64 " packets checked, %" PRIu64 " differ\n",
+			     g_fetch_copy.checked, g_fetch_copy.mismatches);
+		}
+		return guest;
+	}
+	available_dw = count;
+	return copy.data();
+}
+
+// Packets that make command fetch wait for earlier GPU work.
+bool IsFetchSync(uint32_t opcode, const uint32_t* packet, uint32_t available_dw) {
+	switch (opcode) {
+		case Pm4::IT_PFP_SYNC_ME:
+		case Pm4::IT_REWIND: return true;
+		case Pm4::IT_WAIT_REG_MEM:
+		case Pm4::IT_WAIT_REG_MEM_64:
+			// ENGINE_SEL (bit 8): the prefetch parser waits, not only the micro engine.
+			return available_dw >= 2 && (packet[1] & 0x100u) != 0;
+		default: return false;
+	}
+}
+
+} // namespace
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
-	const bool debug_dump = graphics_debug_dump_enabled();
+	const bool debug_dump  = graphics_debug_dump_enabled();
+	const bool fetch_order = GetFetchOrderMode() != FetchOrderMode::Off;
+	auto&      buffers     = m_renderer.GetBufferCache();
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
@@ -587,11 +704,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			continue;
 		}
 
-		const auto* const packet        = cursor.commands.data() + cursor.offset_dw;
-		const auto        total_dw      = static_cast<uint32_t>(cursor.commands.size());
-		const auto        remaining_dw  = total_dw - cursor.offset_dw;
-		const auto        packet_header = packet[0];
-		const auto        opcode        = (packet_header >> 8u) & 0xffu;
+		const auto* const guest_packet = cursor.commands.data() + cursor.offset_dw;
+		const auto        total_dw     = static_cast<uint32_t>(cursor.commands.size());
+		const auto        remaining_dw = total_dw - cursor.offset_dw;
+		uint32_t          available_dw = remaining_dw;
+		const auto* const packet =
+		    fetch_order ? FetchPacket(buffers, guest_packet, remaining_dw, available_dw)
+		                : guest_packet;
+		const auto packet_header = packet[0];
+		const auto opcode        = (packet_header >> 8u) & 0xffu;
 
 		if (packet_header == 0x80000000u || Pm4::PacketSizeDw(packet_header) == 1u) {
 			cursor.offset_dw++;
@@ -621,11 +742,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			const auto offset = cursor.offset_dw;
 			LOGF("unknown PM4 packet: data=0x%016" PRIx64 ", num_dw=%" PRIu32
 			     ", offset=0x%05" PRIx32 ", current=0x%016" PRIx64 "\n",
-			     reinterpret_cast<uint64_t>(packet - offset), total_dw, offset,
-			     reinterpret_cast<uint64_t>(packet));
+			     reinterpret_cast<uint64_t>(guest_packet - offset), total_dw, offset,
+			     reinterpret_cast<uint64_t>(guest_packet));
 			const auto  dump_begin = (offset > 8 ? offset - 8 : 0);
 			const auto  dump_end   = std::min<uint32_t>(total_dw, offset + 16);
-			auto* const base       = packet - offset;
+			auto* const base       = guest_packet - offset;
 			for (uint32_t i = dump_begin; i < dump_end; i++) {
 				LOGF("\t%05" PRIx32 "%s %08" PRIx32 "\n", i, (i == offset ? ":" : " "), base[i]);
 			}
@@ -633,11 +754,16 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 
 		if (!g_cp_op_keeps_draw_window[opcode]) {
-			m_renderer.GetBufferCache().EndDrawWindow();
+			buffers.EndDrawWindow();
 		}
-		const auto packet_dw =
-		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
-		EXIT_IF(packet_dw > remaining_dw);
+		if (fetch_order && IsFetchSync(opcode, packet, available_dw)) {
+			buffers.AdvanceFetchEpoch();
+		}
+		// Handlers see the dwords they may read; the offset (total minus remaining) stays right.
+		const auto packet_dw = handler(*this, packet_header & ~1u, packet + 1, available_dw,
+		                               cursor.offset_dw + available_dw) +
+		                       1;
+		EXIT_IF(packet_dw > available_dw);
 		if (execution.m_suspended) {
 			return;
 		}

@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/fetchOrder.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
@@ -85,6 +86,14 @@ public:
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	// Command fetch ordering (see FetchOrderTracker). A packet that holds back command fetch
+	// starts a new epoch.
+	void AdvanceFetchEpoch() { m_fetch_order.Advance(); }
+	// Copies guest memory the command processor may fetch without waiting for the GPU: the range
+	// has GPU-modified pages, but every GPU-modified byte in it was marked in the current fetch
+	// epoch. Returns false when the range must be read in place (no GPU-modified page, or GPU
+	// writes the guest has synchronized with); the pages keep their state either way.
+	[[nodiscard]] bool ReadUnorderedCommands(uint64_t vaddr, uint64_t size, void* data);
 	// Color metadata the GPU found free of the clear keys in `keys` (bits of code >> 5) stays so
 	// until a GPU write or download.
 	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys);
@@ -159,6 +168,7 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	FetchOrderTracker                                 m_fetch_order;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;
