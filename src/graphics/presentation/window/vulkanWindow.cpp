@@ -3,9 +3,13 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+
+#include <cstdlib>
+#include "common/parallelFor.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/commandRecorder.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -69,7 +73,7 @@ vk::PhysicalDeviceVulkan12Features WindowContext::RequiredVulkan12Features() noe
 }
 
 vk::PhysicalDeviceVulkan13Features WindowContext::RequiredVulkan13Features() noexcept {
-	return {.synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE};
+	return {.pipelineCreationCacheControl = VK_TRUE, .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE};
 }
 
 static bool HasExtension(const std::vector<vk::ExtensionProperties>& extensions, const char* name) {
@@ -253,6 +257,7 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 		check_feature(robustness2.nullDescriptor, "nullDescriptor");
 		check_feature(features13.dynamicRendering, "dynamicRendering");
 		check_feature(features13.synchronization2, "synchronization2");
+		check_feature(features13.pipelineCreationCacheControl, "pipelineCreationCacheControl");
 		check_feature(device_features2.features.sampleRateShading, "sampleRateShading");
 		check_feature(device_features2.features.depthBiasClamp, "depthBiasClamp");
 		check_feature(device_features2.features.shaderClipDistance, "shaderClipDistance");
@@ -410,6 +415,18 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	{
+		const char* priority_switch = std::getenv("KYTY_VRAM_PRIORITY");
+		graphics.memory_priority    = (priority_switch == nullptr || *priority_switch != '0') &&
+		                           HasExtension(available_extensions, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) &&
+		                           HasExtension(available_extensions, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+		if (graphics.memory_priority) {
+			add(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+			add(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+		}
+		Log::WriteToConsoleAndLog(graphics.memory_priority ? "Memory priority: on (KYTY_VRAM_PRIORITY)\n"
+		                                                   : "Memory priority: off (KYTY_VRAM_PRIORITY)\n");
+	}
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
@@ -569,6 +586,23 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.fragmentStoresAndAtomics = VK_TRUE;
 	device_features.samplerAnisotropy        = VK_TRUE;
 	device_features.robustBufferAccess       = VK_TRUE;
+	{
+		const char* sparse_switch = std::getenv("KYTY_SPARSE_TABLE");
+		uint32_t    count         = 0;
+		graphics.physical_device.getQueueFamilyProperties(&count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(count);
+		graphics.physical_device.getQueueFamilyProperties(&count, families.data());
+		graphics.sparse_buffers = (sparse_switch == nullptr || *sparse_switch != '0') && queue_family < count &&
+		                          (families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
+		                          supported2.features.sparseBinding == VK_TRUE && supported2.features.sparseResidencyBuffer == VK_TRUE &&
+		                          graphics.physical_device_properties.sparseProperties.residencyNonResidentStrict == VK_TRUE;
+		if (graphics.sparse_buffers) {
+			device_features.sparseBinding         = VK_TRUE;
+			device_features.sparseResidencyBuffer = VK_TRUE;
+		}
+		Log::WriteToConsoleAndLog(graphics.sparse_buffers ? "Sparse page table: on (KYTY_SPARSE_TABLE)\n"
+		                                                  : "Sparse page table: off (KYTY_SPARSE_TABLE)\n");
+	}
 #if !defined(__APPLE__)
 	device_features.depthBounds = VK_TRUE; // unsupported by MoltenVK
 	device_features.depthClamp  = VK_TRUE;
@@ -601,7 +635,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    Config::OcclusionQueriesEnabled() && supported12.hostQueryReset;
 	graphics.occlusion_query_precise_enabled =
 	    graphics.occlusion_queries_enabled && supported2.features.occlusionQueryPrecise;
-	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
+	features12.hostQueryReset             = supported12.hostQueryReset; // For GpuTimes too.
 	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
@@ -629,11 +663,31 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.robust_buffer_access_enabled ? "robustBufferAccess2" : "shader checks");
 
 	const float                     queue_priority = 1.0f;
-	const vk::DeviceQueueCreateInfo queue_create_info {
-	    .queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority};
+	vk::DeviceQueueCreateInfo queue_create_infos[2] {};
+	queue_create_infos[0] = {.queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority};
+	uint32_t queue_count = 1;
+	const char* copy_switch = std::getenv("KYTY_COPY_QUEUE");
+	if (copy_switch == nullptr || *copy_switch != '0') {
+		uint32_t family_count = 0;
+		graphics.physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		graphics.physical_device.getQueueFamilyProperties(&family_count, families.data());
+		for (uint32_t family = 0; family < family_count; ++family) {
+			const auto flags = families[family].queueFlags;
+			if (families[family].queueCount == 0 || !(flags & vk::QueueFlagBits::eTransfer) ||
+			    (flags & (vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute))) {
+				continue;
+			}
+			graphics.copy_family  = family;
+			queue_create_infos[1] = {.queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &queue_priority};
+			queue_count           = 2;
+			break;
+		}
+	}
+	Log::WriteToConsoleAndLog(queue_count == 2 ? "Copy queue: on (KYTY_COPY_QUEUE)\n" : "Copy queue: off (KYTY_COPY_QUEUE)\n");
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
-	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = 1,
-	                                        .pQueueCreateInfos       = &queue_create_info,
+	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = queue_count,
+	                                        .pQueueCreateInfos       = queue_create_infos,
 	                                        .enabledExtensionCount   = extension_count,
 	                                        .ppEnabledExtensionNames = device_extensions.data(),
 	                                        .pEnabledFeatures        = &device_features};
@@ -656,7 +710,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
-	    vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {.extendedDynamicState = VK_TRUE}};
+	    vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {.extendedDynamicState = VK_TRUE},
+	    vk::PhysicalDeviceMemoryPriorityFeaturesEXT {.memoryPriority = VK_TRUE},
+	    vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT {.pageableDeviceLocalMemory = VK_TRUE}};
+	if (!graphics.memory_priority) {
+		create.unlink<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>();
+		create.unlink<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
+	}
 	if (!workgroup_layout.workgroupMemoryExplicitLayout) {
 		create.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
 	}
@@ -1007,16 +1067,23 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions));
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
+	if (graphic_ctx.copy_family != static_cast<uint32_t>(-1)) {
+		graphic_ctx.device.getQueue(graphic_ctx.copy_family, 0, &graphic_ctx.copy_queue);
+	}
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	CommandRecorder::Install();
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
 	}
 
+	// The pipeline cache warm-up runs in this constructor on the window thread: keep answering Windows meanwhile.
+	Common::SetParallelWaitPump([] { SDL_PumpEvents(); });
 	render_context = std::make_unique<RenderContext>(graphic_ctx);
+	Common::SetParallelWaitPump(nullptr);
 	LibKernel::Memory::InstallGpuResources(render_context.get());
 	presenter = std::make_unique<Presenter>(*this);
 	Vr::OpenXrStartSession(graphic_ctx);

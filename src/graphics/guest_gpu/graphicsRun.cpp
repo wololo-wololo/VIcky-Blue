@@ -4,13 +4,17 @@
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallReport.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/commandRecorder.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/guestSync.h"
+#include "graphics/host_gpu/renderer/indirectArgs.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -24,7 +28,9 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
+#include <string>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -232,11 +238,13 @@ void CommandProcessor::BufferFlush() {
 
 void CommandProcessor::BufferWait() {
 	BufferInit();
+	const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::GuestWaitIdle);
 	GetScheduler().Finish();
 }
 
 void CommandProcessor::WaitForRewind(bool valid) {
 	if (!valid) {
+		Common::StallReport::NoteWait("REWIND", 0, 0, 0, 0, 0);
 		SuspendPm4();
 	}
 }
@@ -263,7 +271,10 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+	const T value = *addr;
+	if (!TestWaitRegMemValue(value, ref, mask, func)) {
+		Common::StallReport::NoteWait("WAIT_REG_MEM", reinterpret_cast<uintptr_t>(addr), ref, mask,
+		                              func, value);
 		SuspendPm4();
 	}
 }
@@ -277,6 +288,8 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
+		Common::StallReport::NoteWait("MEM_SEMAPHORE", reinterpret_cast<uintptr_t>(counter), 0, 0,
+		                              4, 0);
 		SuspendPm4();
 	} else {
 		(*counter)--;
@@ -305,6 +318,10 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	if (!write_one_address && dw_num != 0u &&
+	    m_renderer.GetBufferCache().TryWriteGpuModified(dst, src, uint64_t {dw_num} * 4u)) {
+		return;
+	}
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -413,6 +430,39 @@ void GuestGpu::ThreadRun(void* data) {
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_state = gpu;
+	Common::StallReport::SetGpuThread();
+	// The stall report's view of the queues. It runs on the report thread, so it only tries the lock.
+	Common::StallReport::SetDumper(Common::StallReport::Dumper::GpuQueues, gpu, [gpu]() -> std::string {
+		if (!gpu->m_queue_mutex.TryLock()) {
+			return "busy";
+		}
+		std::string out;
+		uint32_t    shown = 0;
+		uint32_t    more  = 0;
+		for (uint32_t id = 0; id < QueueCount; id++) {
+			const auto& queue = gpu->m_queues[id];
+			if (queue.empty()) {
+				continue;
+			}
+			if (shown == 8) {
+				more++;
+				continue;
+			}
+			out += fmt::format("{}q{} {}{}", out.empty() ? "" : ", ", id, queue.size(),
+			                   queue.front().blocked ? " (front blocked)" : "");
+			shown++;
+		}
+		const auto commands = gpu->m_commands.size();
+		gpu->m_queue_mutex.Unlock();
+		if (out.empty()) {
+			out = "all empty";
+		}
+		if (more != 0) {
+			out += fmt::format(", +{} more", more);
+		}
+		return out + fmt::format(", host commands {}", commands);
+	});
+	CommandRecorder::BindThread();
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));
@@ -427,6 +477,7 @@ void GuestGpu::ThreadRun(void* data) {
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
+				Common::StallReport::SetActivity(Common::StallReport::Activity::Idle);
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
@@ -438,6 +489,8 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_commands.pop_front();
 				EXIT_IF(gpu->m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 				gpu->m_processing = true;
+				Common::StallReport::SetActivity(Common::StallReport::Activity::Running,
+				                                 "host command");
 			} else {
 				int selected_queue = -1;
 				for (uint32_t offset = 0; offset < QueueCount; offset++) {
@@ -449,6 +502,8 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					gpu->m_processing = false;
+					Common::StallReport::SetActivity(
+					    Common::StallReport::Activity::AllQueuesBlocked);
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
@@ -463,10 +518,14 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_submission_count--;
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				gpu->m_processing = true;
+				Common::StallReport::SetActivity(Common::StallReport::Activity::Running, "queue",
+				                                 static_cast<uint64_t>(selected_queue));
 			}
 		}
 		if (should_stop) {
 			gpu->m_gfx_cp->BufferWait();
+			Common::StallReport::ClearDumper(Common::StallReport::Dumper::GpuQueues, gpu);
+			Common::StallReport::ClearGpuThread();
 			g_gpu_state = nullptr;
 			return;
 		}
@@ -494,10 +553,12 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
+			Common::StallReport::QueueBlocked(submission.queue_id);
 			submission.blocked = true;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
 		} else {
+			Common::StallReport::QueueRan(submission.queue_id);
 			for (auto& queue: gpu->m_queues) {
 				if (!queue.empty()) {
 					queue.front().blocked = false;
@@ -552,6 +613,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	}
 	execution.m_suspended     = false;
 	execution.m_made_progress = false;
+	GuestSync::Get().Note(256);
 
 	struct ExecutionScope {
 		explicit ExecutionScope(Pm4Execution& execution) { g_current_execution = &execution; }
@@ -704,6 +766,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			continue;
 		}
 
+		if (cursor.offset_dw == 0) {
+			buffers.NoteCommands(reinterpret_cast<uint64_t>(cursor.commands.data()),
+			                     cursor.commands.size_bytes());
+		}
 		const auto* const guest_packet = cursor.commands.data() + cursor.offset_dw;
 		const auto        total_dw     = static_cast<uint32_t>(cursor.commands.size());
 		const auto        remaining_dw = total_dw - cursor.offset_dw;
@@ -755,6 +821,18 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			buffers.EndDrawWindow();
+			// The calls themselves and stores of the command processor do not order the calls around them.
+			switch (opcode) {
+				case Pm4::IT_DISPATCH_DIRECT:
+				case Pm4::IT_DISPATCH_INDIRECT:
+				case Pm4::IT_WRITE_DATA:
+				case Pm4::IT_RELEASE_MEM:
+				case Pm4::IT_COPY_DATA:
+				case Pm4::IT_COND_EXEC:
+				case Pm4::IT_SET_PREDICATION:
+				case Pm4::IT_GET_LOD_STATS: break;
+				default: GuestSync::Get().Note(opcode); break;
+			}
 		}
 		if (fetch_order && IsFetchSync(opcode, packet, available_dw)) {
 			buffers.AdvanceFetchEpoch();
@@ -838,6 +916,9 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 				const auto end   = results[db * 2u + 1u];
 				if ((begin & end & ready_bit) == 0) {
 					if (wait_op == 0) {
+						Common::StallReport::NoteWait(
+						    "PREDICATION", reinterpret_cast<uintptr_t>(&results[db * 2u]),
+						    ready_bit, ready_bit, 3, begin & end);
 						SuspendPm4();
 					} else {
 						m_predicate_skip = false;
@@ -863,6 +944,29 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
 void CommandProcessor::CountDraw() {
+	GetScheduler().Context().GetBufferCache().NoteCallBoundary();
+	// Submit when the host GPU has nothing to do and some calls are recorded, so that it works
+	// while the CPU records the next ones. KYTY_EARLY_SUBMIT = the number of calls, 0 = off.
+	static const uint64_t early = [] {
+		const char* value = std::getenv("KYTY_EARLY_SUBMIT");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : 32ull;
+	}();
+	if (early != 0) {
+		// One host tick can hold calls of several queues; the count starts again with each tick.
+		static thread_local uint64_t last_tick = 0, calls = 0;
+		auto&                        scheduler = GetScheduler();
+		const auto                   tick      = scheduler.CurrentTick();
+		if (tick != last_tick) {
+			last_tick = tick;
+			calls     = 0;
+		}
+		++calls;
+		if (calls >= early && (calls - early) % 8 == 0) {
+			auto& master = scheduler.GetMasterSemaphore();
+			if (!master.IsFree(tick - 1)) master.Refresh();
+			if (master.IsFree(tick - 1)) scheduler.Flush();
+		}
+	}
 	if (m_flush_draws == 0) {
 		return;
 	}
@@ -960,6 +1064,10 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	// NUM_INSTANCES keeps the last draw's instance count.
 	m_num_instances_addr = args_addr + static_cast<uint64_t>(draw_count - 1) * stride_in_bytes +
 	                       offsetof(vk::DrawIndirectCommand, instanceCount);
+	{
+		Common::LockGuard lock(m_renderer.GetMutex());
+		if (IndirectArgs::Get().Empty(m_renderer, args_addr, stride_in_bytes, draw_count, false)) return;
+	}
 	// The GPU reads the records if the shaders allow; the VS prolog removes Vulkan's bases
 	// from the index VGPRs and copies them only to the user SGPRs the packet patches.
 	DrawIndirectArgs records {args_addr, draw_count, stride_in_bytes};
@@ -1005,6 +1113,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
+	CountDraw();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
@@ -1023,6 +1132,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;
 	}
+	CountDraw();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
 	                                                IsAsyncComputeQueue());
@@ -1039,6 +1149,8 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 	BufferFlush();
 
+	Common::StallReport::GpuScope stall(Common::StallReport::Activity::WaitFlipDone, nullptr, 0,
+	                                    reinterpret_cast<uintptr_t>(label));
 	// Keep running queued GPU-thread commands while this packet waits for the flip. Other threads
 	// send guest memory unmaps here synchronously; blocking for the whole flip held each of them
 	// for up to a frame and slowed the title's streaming loads to a crawl. ProcessPm4 already runs
@@ -1097,6 +1209,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
+			if (buffers.TryWriteGpuModified(vaddr, value, size)) return;
 			std::memcpy(address, value, size);
 		}
 	};
@@ -1111,6 +1224,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		case 3: data = Sync::ReadReferenceClock(); [[fallthrough]];
 		case 2: write_label(&data, sizeof(data)); break;
 		case 5: {
+			const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::GdsRead);
 			GetScheduler().Finish();
 			const auto gds = static_cast<uint32_t>(data);
 			Sync::ReadGds(*m_renderer.GetBufferCache().GetGdsBuffer(),
