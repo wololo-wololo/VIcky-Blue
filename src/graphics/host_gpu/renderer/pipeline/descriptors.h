@@ -17,6 +17,7 @@
 namespace Libs::Graphics {
 
 struct ShaderStageRuntime;
+struct BigBindMemo;
 
 struct TextureBinding {
 	ImageId                    image_id;
@@ -26,6 +27,7 @@ struct TextureBinding {
 	std::vector<vk::ImageView> mip_views;
 };
 
+struct KeptBinds;
 struct PreparedBindings {
 	struct BufferSource {
 		uint64_t address = 0;
@@ -44,6 +46,13 @@ struct PreparedBindings {
 	// become stale and need resolving again when bindings are rebound.
 	std::vector<BufferSource>             buffer_sources;
 	std::vector<vk::DescriptorBufferInfo> buffers;
+	// The descriptors to commit: buffers, or a big table's remembered ones.
+	const vk::DescriptorBufferInfo*       buffer_infos = nullptr;
+	// Set by FindBuffers when only the normal buffers were resolved (the memo has the candidates).
+	BigBindMemo*                          bind_memo = nullptr;
+	// The memo this call binds from, and its kept set and buffers; nullptr: none.
+	BigBindMemo*                          kept_memo = nullptr;
+	KeptBinds*                            kept      = nullptr;
 	std::vector<TextureBinding>           images;
 	std::vector<ImageSource>              image_sources;
 	std::vector<vk::Sampler>              samplers;
