@@ -650,10 +650,6 @@ private:
 		const auto message =
 		    fmt::format("shader resource tracking: hash=0x{:016x} stage={} pc=0x{:08x} {}",
 		                m_program.shader_hash, StageName(m_program.stage), pc, reason);
-		if (m_program.stage == ShaderType::Compute) {
-			std::printf("%s\n", message.c_str());
-			throw UnsupportedComputeShader(message);
-		}
 		EXIT("%s", message.c_str());
 		std::abort();
 	}

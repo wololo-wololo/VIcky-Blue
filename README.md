@@ -56,8 +56,10 @@ Known state:
     has no title id and stores them under the name `UNKNOWN`
     ([#27](https://github.com/wololo-wololo/VIcky-Blue/issues/27)). The first boot still compiles
     everything; with a complete cache the warm-up before the first frame took 30 s.
-- Compute dispatches whose shader resources cannot be tracked or specialized are skipped by a
-  temporary workaround ([#2](https://github.com/wololo-wololo/VIcky-Blue/issues/2)). Draws used
+- Compute dispatches whose shader resources cannot be specialized are skipped by a temporary
+  workaround. The matching skip for compute shaders whose resources could not be tracked is
+  removed: a tracking failure now stops the emulator for every stage, as it does for graphics
+  ([#2](https://github.com/wololo-wololo/VIcky-Blue/issues/2)). Draws used
   to skip on specialization failures too
   ([#15](https://github.com/wololo-wololo/VIcky-Blue/issues/15)), which was part of why the image
   was incomplete.

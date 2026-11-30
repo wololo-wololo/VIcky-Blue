@@ -435,28 +435,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
 	ShaderRecompiler::TranslateResult translated;
-	try {
-		if (current != nullptr) {
-			if (!current->calls.empty()) {
-				if (entry == m_program_cache.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
-				translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
-				translated.program.source_reads = current->reads;
-			} else {
-				translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
-			}
+	if (current != nullptr) {
+		if (!current->calls.empty()) {
+			if (entry == m_program_cache.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
+			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+			translated.program.source_reads = current->reads;
 		} else {
-			translated = ShaderRecompiler::TranslateProgram(params.code, options);
+			translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
 		}
-	} catch (const ShaderRecompiler::IR::UnsupportedComputeShader&) {
-		PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} "
-		                 "reason=resource tracking failed; rendering is incomplete",
-		                 params.hash);
-		if (entry == m_program_cache.end()) {
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
-		} else {
-			entry->second.skip_dispatch = true;
-		}
-		return nullptr;
+	} else {
+		translated = ShaderRecompiler::TranslateProgram(params.code, options);
 	}
 	if (entry == m_program_cache.end()) {
 		auto retained = !source.calls.empty()
