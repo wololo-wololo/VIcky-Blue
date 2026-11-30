@@ -1,5 +1,6 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/pssr.h"
+#include "graphics/host_gpu/commandRecorder.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 
 #include <api/include/vk/ffx_api_vk.h>
@@ -8,6 +9,9 @@
 #include <optional>
 #include <tuple>
 #include <upscalers/include/ffx_upscale.h>
+
+// The upscalers drain the command recorder, which these tests do not start.
+void Libs::Graphics::CommandRecorder::Drain() {}
 
 namespace {
 

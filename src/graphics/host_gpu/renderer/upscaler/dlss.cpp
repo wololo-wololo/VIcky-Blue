@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/commandRecorder.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 
 #include "common/logging/log.h"
@@ -332,6 +333,7 @@ Parameter* Capabilities() {
 Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
 	SetCreation(*g_parameters, creation, Config::GetDlssPreset());
 	Feature* feature = nullptr;
+	CommandRecorder::Drain();
 	if (const auto result = g_api.create(g_device, static_cast<VkCommandBuffer>(command),
 	                                     SUPER_SAMPLING, g_parameters, &feature);
 	    !Succeeded(result)) {
@@ -346,6 +348,7 @@ Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
 bool Evaluate(vk::CommandBuffer command, const Feature* feature, const Pssr::Request& request,
               Inputs& inputs, bool reset) {
 	SetEvaluation(*g_parameters, request, inputs, reset);
+	CommandRecorder::Drain();
 	if (const auto result =
 	        g_api.evaluate(static_cast<VkCommandBuffer>(command), feature, g_parameters, nullptr);
 	    !Succeeded(result)) {
