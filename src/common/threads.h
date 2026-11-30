@@ -39,6 +39,7 @@ public:
 
 	void Lock();
 	void Unlock();
+	bool TryLock();
 
 	KYTY_CLASS_NO_COPY(Mutex);
 
@@ -48,6 +49,7 @@ private:
 #else
 	void Lock() { m_mutex.lock(); }
 	void Unlock() { m_mutex.unlock(); }
+	bool TryLock() { return m_mutex.try_lock(); }
 
 private:
 	std::recursive_mutex m_mutex;

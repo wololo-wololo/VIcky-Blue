@@ -54,6 +54,14 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	// A transfer-only queue for readbacks; null when the device has none or it is off.
+	uint32_t                           copy_family  = static_cast<uint32_t>(-1);
+	vk::Queue                          copy_queue   = nullptr;
+	// Sparse buffers whose unbound pages read zero (KYTY_SPARSE_TABLE).
+	bool                               sparse_buffers = false;
+	// The memory has priorities, and the video memory takes more than its budget: the system
+	// moves the cold textures out first (KYTY_VRAM_PRIORITY).
+	bool                               memory_priority = false;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
@@ -116,6 +124,8 @@ struct GraphicContext {
 		uint64_t usage        = 0; // Whole process, as reported by VK_EXT_memory_budget.
 		uint64_t budget       = 0;
 		uint32_t allocations  = 0;
+		uint64_t block_bytes  = 0; // VMA's memory blocks, and the allocations in them.
+		uint64_t used_bytes   = 0;
 		bool     device_local = false;
 	};
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
@@ -157,6 +167,7 @@ struct VulkanImage {
 	VulkanImageState              state;
 	std::vector<VulkanImageState> subresource_states;
 	VmaAllocation                allocation = nullptr;
+	bool                         recyclable = false; // DeleteImage may keep it for the next CreateImage.
 };
 
 

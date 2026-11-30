@@ -3,6 +3,8 @@
 
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <string>
+
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
 // Canonical module-affecting resource state. Runtime addresses and descriptor payloads remain in
@@ -71,9 +73,16 @@ struct ResourceSpecialization {
 };
 
 // GPU-selected buffer tables with at least this many distinct candidates take their candidates'
-// layouts from runtime words (ResourceSpecialization::Buffer::runtime_layout).
+// layouts from runtime words (ResourceSpecialization::Buffer::runtime_layout). Set once at start
+// (KYTY_RUNTIME_LAYOUT_MIN); a table below it bakes each candidate's layout into the module.
 uint32_t RuntimeLayoutMinCandidates();
+void     SetRuntimeLayoutMinCandidates(uint32_t candidates);
 void     SetRuntimeLayoutMinCandidatesForTests(uint32_t candidates);
+
+// The first difference between two specializations, for the "New variant" log line: a count
+// ("buffers 12 -> 16") or a field ("buffer 7 packed_stride 12288 -> 0"). Empty when they are equal.
+std::string DescribeSpecializationChange(const ResourceSpecialization& before,
+                                         const ResourceSpecialization& after);
 
 // Extracts the descriptor/SRT value graph before resource specialization. The returned plan owns
 // its values and is independent of the translated shader CFG.
@@ -87,6 +96,9 @@ bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePl
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
+
+// Patch the remembered big table when few of its rows changed (KYTY_TABLE_PATCH, default on).
+void SetTablePatch(bool on);
 
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);

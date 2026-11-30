@@ -7,6 +7,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallReport.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -206,7 +207,10 @@ struct VideoOutConfig {
 class FlipQueue {
 public:
 	FlipQueue(Graphics::Presenter& presenter, uint32_t width, uint32_t height)
-	    : m_presenter(presenter), m_width(width), m_height(height) {}
+	    : m_presenter(presenter), m_width(width), m_height(height) {
+		Common::StallReport::SetDumper(Common::StallReport::Dumper::FlipQueue, this,
+		                               [this] { return DumpForStallReport(); });
+	}
 	~FlipQueue();
 	KYTY_CLASS_NO_COPY(FlipQueue);
 
@@ -222,6 +226,9 @@ public:
 
 private:
 	enum class RequestState { Reserved, Ready, Presenting };
+
+	// Runs on the stall report thread, so it only tries the lock.
+	std::string DumpForStallReport();
 
 	struct Request {
 		uint64_t                    id;
@@ -913,7 +920,27 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	return true;
 }
 
+std::string FlipQueue::DumpForStallReport() {
+	if (!m_mutex.TryLock()) {
+		return "flip queue busy";
+	}
+	size_t reserved = 0;
+	size_t ready    = 0;
+	size_t presenting = 0;
+	for (const auto& request: m_requests) {
+		reserved += request.state == RequestState::Reserved;
+		ready += request.state == RequestState::Ready;
+		presenting += request.state == RequestState::Presenting;
+	}
+	const auto cpu       = m_cpu_requests.size();
+	const auto cancelled = m_cancelled_requests.size();
+	m_mutex.Unlock();
+	return fmt::format("queue reserved {}, ready {}, presenting {}, cpu {}, cancelled {}", reserved,
+	                   ready, presenting, cpu, cancelled);
+}
+
 FlipQueue::~FlipQueue() {
+	Common::StallReport::ClearDumper(Common::StallReport::Dumper::FlipQueue, this);
 	for (auto* queue: {&m_requests, &m_cpu_requests, &m_cancelled_requests}) {
 		for (auto& request: *queue) {
 			if (request.frame != nullptr) {
@@ -1191,6 +1218,7 @@ bool FlipQueue::Flip() {
 		r.cfg->flip_status.flipPendingNum--;
 		r.cfg->flip_status.gcQueueNum -= r.source == FlipRequestSource::GpuEop;
 		TriggerVideoOutEvents(*r.cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
+		Common::StallReport::NoteFlip();
 		it = m_requests.erase(it);
 	}
 	m_done_cond_var.SignalAll();

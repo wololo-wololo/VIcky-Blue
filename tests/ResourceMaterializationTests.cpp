@@ -8,6 +8,10 @@
 #include <cstdlib>
 #include <limits>
 
+namespace Libs::Graphics::ShaderRecompiler::IR {
+std::string MaterializeMemoReport();
+}
+
 namespace {
 
 void Check(bool value, const char *text) {
@@ -1527,6 +1531,236 @@ void TestIndirectImageSamplerClasses(bool mixed) {
   }
 }
 
+// A buffer table whose candidates repeat a few layouts takes those layouts from runtime words
+// once it has RuntimeLayoutMinCandidates() candidates. New candidate sets then change only the
+// runtime words, and the specialization changes only when a layout is seen for the first time.
+// Below the threshold each candidate's layout is baked in, so each new set is a new module.
+void TestRuntimeLayoutBoundsVariants() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::DstSel;
+  using F = Libs::Graphics::Prospero::BufferFormat;
+  struct RestoreThreshold {
+    ~RestoreThreshold() { SetRuntimeLayoutMinCandidates(256u); }
+  } restore;
+  // Twelve rows: row r reads its stride word from user data r and its format word from user
+  // data 12 + r % 4. Format word 0 makes a null row (stride 0, the empty class).
+  constexpr uint32_t rows = 12u;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = program.resource_tracking_complete = true;
+  program.user_data_count = 16u;
+  auto &block = AddValueBlock(program);
+  const auto user = [&](uint32_t word) {
+    return Value(&block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(word))}));
+  };
+  for (uint32_t row = 0; row < rows; ++row) {
+    DescriptorSource source;
+    source.dword_count = 4u;
+    source.dwords.fill(Value(0u));
+    source.dwords[0] = Value(0x100000u * (row + 1u));
+    source.dwords[1] = user(row);
+    source.dwords[2] = Value(64u);
+    source.dwords[3] = user(rows + row % 4u);
+    program.descriptor_sources.push_back(source);
+  }
+  DescriptorSource root;
+  root.dword_count = 4u;
+  root.dwords.fill(Value(0u));
+  auto &indirect = root.indirect_descriptor.emplace();
+  indirect.indexed = true;
+  for (uint32_t row = 0; row < rows; ++row) indirect.sources.push_back(row);
+  program.descriptor_sources.push_back(root);
+  program.info.buffers.push_back({.source = rows, .max_byte_extent = 4u, .read = true, .formatted = true});
+  auto plan = Extract(program);
+
+  const std::array<uint32_t, 4> strides{4u, 16u, 64u, 12288u};
+  const std::array<uint32_t, 3> formats{(uint32_t(F::k8UInt) << 12u) | DstSel(4, 0, 0, 1),
+                                        (uint32_t(F::k32Float) << 12u) | DstSel(4, 0, 0, 1),
+                                        (uint32_t(F::k32Float) << 12u) | DstSel(4, 5, 0, 1)};
+  // Runs calls candidate sets from a fixed seed and returns the number of distinct
+  // specializations. Format slot 3 can be null, so each call has 9 to 11 candidates.
+  const auto run = [&](uint32_t threshold, uint32_t calls) {
+    SetRuntimeLayoutMinCandidates(threshold);
+    std::array<uint32_t, 16> data{};
+    const SrtRuntime runtime{.user_data = data};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    std::vector<ResourceSpecialization> distinct;
+    uint32_t seed = 0x2545f491u;
+    const auto next = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8u; };
+    for (uint32_t call = 0; call < calls; ++call) {
+      for (uint32_t row = 0; row < rows; ++row) data[row] = strides[next() % strides.size()] << 16u;
+      // The first 40 sets use only the first format (and null rows), so the class list must
+      // grow when the other formats appear, and keep the classes it had.
+      for (uint32_t slot = 0; slot < 4u; ++slot) {
+        const auto pick = call < 40u ? (slot == 3u ? next() % 2u * 3u : 0u) : next() % (slot == 3u ? 4u : 3u);
+        data[rows + slot] = pick == 3u ? 0u : formats[pick];
+      }
+      const auto known = specialization.buffer_layout_classes;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization),
+            "a table of repeated layouts failed to materialize");
+      Check(std::ranges::includes(specialization.buffer_layout_classes, known),
+            "the layout class list lost a class");
+      const auto &table = specialization.buffers[0];
+      if (threshold <= rows - 3u) {
+        Check(table.runtime_layout && table.indirect_search_iterations != 0u,
+              "a table at the threshold did not take its layouts from runtime words");
+        // Each row's ordinal selects a runtime word with its layout class and its stride.
+        const auto mapping = table.indirect_mapping_offset;
+        const auto words = mapping + 1u + snapshot.flattened_srt[mapping] * 2u;
+        for (uint32_t row = 0; row < rows; ++row) {
+          const auto format_word = data[rows + row % 4u];
+          const auto ordinal = snapshot.flattened_srt[mapping + 2u + row * 2u];
+          const auto word = snapshot.flattened_srt.at(words + ordinal);
+          const auto &layout = specialization.buffer_layout_classes.at(word & 0xffffu);
+          Check((word >> 16u) == (format_word == 0u ? 0u : data[row] >> 16u) &&
+                    layout.empty == (format_word == 0u) &&
+                    (format_word == 0u ||
+                     (uint32_t(layout.format) == format_word >> 12u && layout.swizzle == (format_word & 0xfffu))),
+                "a runtime word lost its row's stride or layout class");
+        }
+      } else {
+        Check(!table.runtime_layout && specialization.buffer_layout_classes.empty(),
+              "a table below the threshold took runtime layouts");
+      }
+      if (std::ranges::find(distinct, specialization) == distinct.end()) distinct.push_back(specialization);
+    }
+    return static_cast<uint32_t>(distinct.size());
+  };
+  // At threshold 4 every set pads to 16 candidates; only the class list (at most 4 classes:
+  // three formats and the empty class) can grow, so there are at most 4 specializations.
+  const auto runtime = run(4u, 200u);
+  Check(runtime >= 2u && runtime <= 4u,
+        "runtime-layout candidate sets kept making new specializations, or the class list never grew");
+  // At the old threshold (256) almost every set is a new specialization.
+  const auto baked = run(256u, 200u);
+  Check(baked > 100u, "baked candidate sets did not make new specializations");
+  std::printf("ResourceMaterializationTests: runtime layout %u specializations, baked %u (200 sets)\n",
+              runtime, baked);
+}
+
+// A big table whose rows change is patched; each row must read what a full call gives it.
+void TestTailPatch(bool patch) {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using F = Libs::Graphics::Prospero::BufferFormat;
+  constexpr uint32_t rows = 1500u, original = 2u;
+  constexpr uint64_t base = 0x5000000000ull;
+  struct Memory {
+    uint64_t base;
+    std::vector<uint32_t> words;
+  } memory{base, std::vector<uint32_t>(rows * 4u)};
+  const SrtMemoryReader read = [](void *userdata, uint64_t address, std::span<uint32_t> out) {
+    const auto &memory = *static_cast<const Memory *>(userdata);
+    if (address < memory.base || (address & 3u) != 0u) return false;
+    const auto first = (address - memory.base) / 4u;
+    if (first + out.size() > memory.words.size()) return false;
+    std::copy_n(memory.words.begin() + static_cast<ptrdiff_t>(first), out.size(), out.begin());
+    return true;
+  };
+  const auto make = [&] {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = program.resource_tracking_complete = true;
+    program.user_data_count = 1u;
+    auto &block = AddValueBlock(program);
+    DescriptorSource table;
+    table.dword_count = 4u;
+    table.dwords.fill(Value(0u));
+    table.dwords[0] = Value(static_cast<uint32_t>(base));
+    table.dwords[1] = Value(static_cast<uint32_t>(base >> 32u) | (16u << 16u));
+    table.dwords[2] = Value(rows);
+    table.dwords[3] = Value(uint32_t(F::k32UInt) << 12u);
+    program.descriptor_sources.push_back(table);
+    DescriptorSource root;
+    root.dword_count = 4u;
+    root.dwords.fill(Value(0u));
+    auto &indirect = root.indirect_descriptor.emplace();
+    indirect.indexed = true;
+    indirect.table_source = 0u;
+    indirect.table_stride = 16u;
+    indirect.table_maximum = rows - 1u;
+    program.descriptor_sources.push_back(root);
+    DescriptorSource normal;
+    normal.dword_count = 4u;
+    normal.dwords.fill(Value(0u));
+    normal.dwords[0] = Value(&block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(0))}));
+    normal.dwords[1] = Value(4u << 16u);
+    normal.dwords[2] = Value(16u);
+    normal.dwords[3] = Value(uint32_t(F::k32UInt) << 12u);
+    program.descriptor_sources.push_back(normal);
+    program.info.buffers.push_back({.source = 1u, .max_byte_extent = 4u, .written = true});
+    program.info.buffers.push_back({.source = 2u, .max_byte_extent = 4u, .read = true});
+    return Extract(program);
+  };
+  const auto plan = make(), reference = make();
+  uint32_t seed = 0x1234567u;
+  const auto next = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8u; };
+  const auto set_row = [&](uint32_t row, uint32_t kind) {
+    const auto at = memory.words.begin() + row * 4u;
+    std::fill_n(at, 4, 0u);
+    if (kind == 0u) return; // Null.
+    at[0] = 0x100000u + kind * 0x100u;
+    at[1] = (kind % 3u + 1u) * 4u << 16u;
+    at[2] = 8u + kind % 5u;
+    at[3] = uint32_t(F::k32UInt) << 12u;
+  };
+  for (uint32_t row = 0; row < rows; ++row) set_row(row, row % 9u == 0u || row + 4u > rows ? 0u : 1u + row % 1000u);
+  SetTablePatch(patch);
+  std::array<uint32_t, 1> data{};
+  const SrtRuntime runtime{.user_data = data, .userdata = &memory, .read_specialization_memory = read};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  (void)MaterializeMemoReport();
+  uint32_t resized = 0, same = 0;
+  uint64_t generation = 0;
+  for (uint32_t call = 0; call < 400u; ++call) {
+    const auto changes = call < 3u || call % 7u == 0u ? 0u : 1u + next() % 100u;
+    for (uint32_t i = 0; i < changes; ++i) {
+      // Calls meet each refusal: more candidates than numbers, and a row after the mapping's end.
+      const auto row = call % 11u == 0u && i == 0u ? rows - 1u : next() % rows;
+      const auto kind = next() % 8u == 0u ? 0u : next() % 4u < (call < 200u ? 2u : 1u) ? 5000u + next() % 3000u : 1u + next() % 1300u;
+      set_row(row, kind);
+    }
+    data[0] = call * 64u;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization), "a big table failed to materialize");
+    if (call >= 2u) {
+      if (changes == 0u) Check(snapshot.tail_generation == generation && generation != 0u, "an equal table got a new generation");
+      else Check(snapshot.tail_generation != generation, "a changed table kept its generation");
+    }
+    same += snapshot.tail_generation == generation;
+    generation = snapshot.tail_generation;
+    ResourceSnapshot want;
+    ResourceSpecialization want_spec;
+    want_spec.buffer_layout_classes = specialization.buffer_layout_classes;
+    Check(MaterializeResources(reference, runtime, want, want_spec), "the reference failed to materialize");
+    Check(want_spec.buffer_layout_classes == specialization.buffer_layout_classes && snapshot.user_data == want.user_data &&
+              snapshot.specialization_reads == want.specialization_reads &&
+              std::equal(want.buffers.begin(), want.buffers.begin() + original, snapshot.buffers.begin()),
+          "a patched call differs outside its table");
+    resized += want.buffers.size() != snapshot.buffers.size();
+    const auto &a = want_spec.buffers[0], &b = specialization.buffers[0];
+    Check(a.runtime_layout && a == b, "a patched table's root differs");
+    const auto row_of = [&](const ResourceSnapshot &from, uint32_t row) {
+      const auto mapping = b.indirect_mapping_offset;
+      const auto extent = from.flattened_srt[mapping];
+      const auto ordinal = row < extent ? from.flattened_srt[mapping + 1u + row] : 0u;
+      const auto word = from.flattened_srt.at(mapping + 1u + extent + ordinal);
+      return std::pair(ordinal == 0u ? DescriptorValue{.dword_count = 4u} : from.buffers.at(original + ordinal - 1u), word);
+    };
+    for (uint32_t row = 0; row < rows; ++row)
+      Check(row_of(want, row) == row_of(snapshot, row), "a patched row differs from a full call");
+    for (size_t i = original; i < specialization.buffers.size(); ++i)
+      Check(specialization.buffers[i].runtime_layout && specialization.buffers[i].indirect_root == 0u,
+            "a patched candidate lost its specialization");
+  }
+  const auto report = MaterializeMemoReport();
+  std::printf("ResourceMaterializationTests: table patch %s, %u unchanged, %u another size: %s\n",
+              patch ? "on" : "off", same, resized, report.c_str());
+  Check((report.find("| patched 0 (") == std::string::npos) == patch, "the table patch switch had no effect");
+  Check(report.find("check differences 0") != std::string::npos, "the memo check found a difference");
+  SetTablePatch(true);
+}
+
 void TestShaderCacheRecords() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   // Equivalent selector domains share one key group, which a load rebuilds.
@@ -1580,6 +1814,9 @@ void DbgExitIfHandler(const char *, const char *, int) { std::abort(); }
 } // namespace Common
 
 int main() {
+#if defined(_WIN32)
+  _putenv_s("KYTY_MATERIALIZE_MEMO_CHECK", "1");
+#endif
   TestWalkerLoadsBypassSpecializationReader();
   TestNativeNestedSrtRefresh();
   TestIntegerRuntimeValueFollowsSrtReads();
@@ -1606,6 +1843,8 @@ int main() {
   for (const bool atomic64 : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(atomic64);
   TestMultisampledNarrowAtomicImageRejected();
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);
+  TestRuntimeLayoutBoundsVariants();
+  for (const bool patch : {true, false}) TestTailPatch(patch);
   TestShaderCacheRecords();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;

@@ -61,6 +61,7 @@ struct ShaderSource {
 		// Inactive variants own their translation state; the pipeline owns the active one.
 		std::optional<IR::ResourcePlan> resource_plan;
 		IR::ResourceSpecialization specialization;
+		std::vector<uint8_t> stride_free;
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;

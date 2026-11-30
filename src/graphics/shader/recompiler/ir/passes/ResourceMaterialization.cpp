@@ -1,4 +1,8 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "common/stableOrdinals.h"
+
+#include "graphics/host_gpu/accessBitmap.h"
+#include "common/stallReport.h"
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -11,10 +15,15 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <string>
+#include <optional>
+#include <cstring>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <functional>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -28,8 +37,82 @@ uint32_t RuntimeLayoutMinCandidates() {
 	return g_runtime_layout_min_candidates;
 }
 
+void SetRuntimeLayoutMinCandidates(uint32_t candidates) {
+	g_runtime_layout_min_candidates = std::max(candidates, 1u);
+}
+
 void SetRuntimeLayoutMinCandidatesForTests(uint32_t candidates) {
-	g_runtime_layout_min_candidates = candidates;
+	SetRuntimeLayoutMinCandidates(candidates);
+}
+
+std::string DescribeSpecializationChange(const ResourceSpecialization& before,
+                                         const ResourceSpecialization& after) {
+	const auto u = [](auto value) { return static_cast<uint64_t>(value); };
+	const auto count = [](const char* kind, size_t a, size_t b) {
+		return fmt::format("{} {} -> {}", kind, a, b);
+	};
+	// The first field of element i that differs, as "<kind> <i> <field> <before> -> <after>".
+#define KYTY_SPECIALIZATION_FIELD(kind, field)                                                   \
+	if (u(a.field) != u(b.field))                                                                 \
+		return fmt::format("{} {} " #field " {} -> {}", kind, i, u(a.field), u(b.field));
+	if (before.buffers.size() != after.buffers.size())
+		return count("buffers", before.buffers.size(), after.buffers.size());
+	for (size_t i = 0; i < before.buffers.size(); ++i) {
+		const auto& a = before.buffers[i];
+		const auto& b = after.buffers[i];
+		KYTY_SPECIALIZATION_FIELD("buffer", packed_stride)
+		KYTY_SPECIALIZATION_FIELD("buffer", descriptor_format)
+		KYTY_SPECIALIZATION_FIELD("buffer", descriptor_swizzle)
+		KYTY_SPECIALIZATION_FIELD("buffer", zero_stride_oob)
+		KYTY_SPECIALIZATION_FIELD("buffer", scalar_empty)
+		KYTY_SPECIALIZATION_FIELD("buffer", indirect_root)
+		KYTY_SPECIALIZATION_FIELD("buffer", indirect_mapping_offset)
+		KYTY_SPECIALIZATION_FIELD("buffer", indirect_search_iterations)
+		KYTY_SPECIALIZATION_FIELD("buffer", runtime_layout)
+	}
+	if (before.images.size() != after.images.size())
+		return count("images", before.images.size(), after.images.size());
+	for (size_t i = 0; i < before.images.size(); ++i) {
+		const auto& a = before.images[i];
+		const auto& b = after.images[i];
+		KYTY_SPECIALIZATION_FIELD("image", numeric_class)
+		KYTY_SPECIALIZATION_FIELD("image", dimension)
+		KYTY_SPECIALIZATION_FIELD("image", mip_count)
+		KYTY_SPECIALIZATION_FIELD("image", conversion_format)
+		KYTY_SPECIALIZATION_FIELD("image", shader_swizzle)
+		KYTY_SPECIALIZATION_FIELD("image", srgb_decode)
+		KYTY_SPECIALIZATION_FIELD("image", indirect_root)
+		KYTY_SPECIALIZATION_FIELD("image", indirect_mapping_offset)
+		KYTY_SPECIALIZATION_FIELD("image", indirect_search_iterations)
+		KYTY_SPECIALIZATION_FIELD("image", cube)
+		KYTY_SPECIALIZATION_FIELD("image", skip_degamma)
+		KYTY_SPECIALIZATION_FIELD("image", fmask)
+		KYTY_SPECIALIZATION_FIELD("image", heap)
+		KYTY_SPECIALIZATION_FIELD("image", atomic_bits)
+		KYTY_SPECIALIZATION_FIELD("image", atomic_signed)
+	}
+	if (before.samplers.size() != after.samplers.size())
+		return count("samplers", before.samplers.size(), after.samplers.size());
+	for (size_t i = 0; i < before.samplers.size(); ++i) {
+		const auto& a = before.samplers[i];
+		const auto& b = after.samplers[i];
+		KYTY_SPECIALIZATION_FIELD("sampler", indirect_root)
+		KYTY_SPECIALIZATION_FIELD("sampler", indirect_mapping_offset)
+		KYTY_SPECIALIZATION_FIELD("sampler", indirect_search_iterations)
+	}
+	if (before.buffer_layout_classes.size() != after.buffer_layout_classes.size())
+		return count("buffer layout classes", before.buffer_layout_classes.size(),
+		             after.buffer_layout_classes.size());
+	for (size_t i = 0; i < before.buffer_layout_classes.size(); ++i) {
+		const auto& a = before.buffer_layout_classes[i];
+		const auto& b = after.buffer_layout_classes[i];
+		KYTY_SPECIALIZATION_FIELD("buffer layout class", root)
+		KYTY_SPECIALIZATION_FIELD("buffer layout class", format)
+		KYTY_SPECIALIZATION_FIELD("buffer layout class", swizzle)
+		KYTY_SPECIALIZATION_FIELD("buffer layout class", empty)
+	}
+#undef KYTY_SPECIALIZATION_FIELD
+	return {};
 }
 
 namespace {
@@ -40,6 +123,17 @@ bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
+}
+
+// Reports once per shader and table that the table takes its candidates' layouts from runtime
+// words, so a log shows which tables stopped specializing modules.
+void NoteRuntimeLayout(uint64_t shader_hash, uint32_t root, uint32_t children) {
+	static std::mutex                                 mutex;
+	static std::set<std::pair<uint64_t, uint32_t>>    reported;
+	std::scoped_lock lock {mutex};
+	if (!reported.emplace(shader_hash, root).second) return;
+	std::fprintf(stderr, "Runtime layout: shader 0x%016llx buffer table %u, %u candidates (padded to %u)\n",
+	            static_cast<unsigned long long>(shader_hash), root, children, std::bit_ceil(children));
 }
 
 Decoder::ImageDimension DescriptorDimension(const DescriptorValue&  descriptor,
@@ -641,6 +735,209 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	return true;
 }
 
+// What a bound buffer descriptor (of `base`, or a candidate of its table) gives to the specialization.
+bool FinishBuffer(DescriptorValue& descriptor_value, const BufferResource& base, ResourceSpecialization::Buffer& buffer) {
+	ShaderBufferResource descriptor;
+	if (!DecodeBufferDescriptor(descriptor_value, descriptor)) return false;
+	if (descriptor.Type() != 0) {
+		descriptor_value.dwords.fill(0);
+		descriptor = {};
+	}
+	auto       packed_stride = descriptor.PackedStride();
+	const auto stride        = packed_stride & 0x3fffu;
+	const bool swizzle       = stride != 0u && ((packed_stride >> 14u) & 1u) != 0u;
+	if (stride == 0u) {
+		packed_stride &= ~((1u << 14u) | (3u << 16u));
+	} else if (!swizzle) {
+		packed_stride &= ~(3u << 16u);
+	}
+	buffer.packed_stride = packed_stride;
+	buffer.descriptor_format =
+	    base.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid;
+	buffer.descriptor_swizzle = base.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7);
+	buffer.zero_stride_oob    = descriptor.OutOfBounds() == 0u && stride == 0u;
+	buffer.scalar_empty       = base.scalar && descriptor.GetSize() == 0u;
+	return true;
+}
+
+ResourceSpecialization::BufferLayoutClass LayoutClassOf(uint32_t root, const ResourceSpecialization::Buffer& buffer) {
+	return {.root = root, .format = buffer.descriptor_format, .swizzle = buffer.descriptor_swizzle,
+	        .empty = (buffer.packed_stride & 0x3fffu) == 0u};
+}
+
+struct DescriptorHash {
+	size_t operator()(const DescriptorValue& value) const {
+		uint64_t hash = 0xcbf29ce484222325ull ^ value.dword_count;
+		for (const auto dword: value.dwords) hash = (hash ^ dword) * 0x100000001b3ull;
+		return static_cast<size_t>(hash ^ (hash >> 32u));
+	}
+};
+
+uint64_t g_tail_generation = 0;
+
+bool& TablePatch() {
+	static bool on = [] {
+		const char* value  = std::getenv("KYTY_TABLE_PATCH");
+		const bool  result = value == nullptr || *value != '0';
+		std::fprintf(stderr, "Table patch: %s (KYTY_TABLE_PATCH)\n", result ? "on" : "off");
+		return result;
+	}();
+	return on;
+}
+
+// See MaterializeResources.
+struct TailMemo {
+	// The numbers of the candidates, made at the first patch after a full call (PatchTail).
+	Common::StableOrdinals<DescriptorValue, DescriptorHash>        ordinals;
+	const std::vector<ResourceSpecialization::BufferLayoutClass>* classes = nullptr;
+	bool                                                           patched_since_full = false;
+	// Of the call in progress.
+	uint64_t    patched_rows   = 0;
+	const char* patch_refused = nullptr;
+	bool        patched       = false;
+	const ResourceSnapshot*       snapshot       = nullptr;
+	const ResourceSpecialization* specialization = nullptr;
+	bool                          valid          = false;
+	uint64_t                      generation     = 0;
+	size_t                        size           = 0; // Buffers, with the candidates.
+	// The key: the table's bytes and geometry, for its root buffer.
+	uint32_t              root   = 0;
+	uint64_t              first  = 0;
+	uint64_t              step   = 0;
+	uint64_t              count  = 0;
+	bool                  affine = false;
+	std::vector<uint32_t> table;
+	// Addresses whose bytes are the table's while they have this version (g_table_version).
+	struct Known {
+		uint64_t address, version;
+	};
+	std::vector<Known> known;
+	uint64_t           known_hits = 0;
+	uint64_t           changed_words = 0;
+	// Mapping and layout words.
+	std::vector<uint32_t> words;
+	// The call's flattened_srt memory that holds these words (and at which word).
+	const uint32_t* flat_data       = nullptr;
+	size_t          flat_offset     = 0;
+	uint64_t        flat_generation = 0;
+	// State of the call in progress.
+	bool held     = false; // The outputs of the last call are in descriptors/specializations.
+	bool hit      = false;
+	bool pending  = false; // The key is this call's.
+	bool conflict = false; // A hit, but another table added candidates: run again without the memo.
+	std::vector<DescriptorValue>                descriptors;
+	std::vector<ResourceSpecialization::Buffer> specializations;
+};
+
+// The table's new bytes (heap_words) differ from the remembered ones in few rows. The candidates
+// keep their numbers: a changed row gives its number back and takes the one of its new value, or a free
+// one. Only the changed mapping words, layout words and descriptors are written. A number without a row
+// is the null descriptor. Returns false (and changes nothing that a full call uses) when it cannot.
+template <typename Normalize>
+bool PatchTail(TailMemo& tail, const ResourcePlan& program, uint32_t resource_index, uint32_t read_dwords,
+               std::vector<uint32_t>& heap_words, Normalize&& normalize) {
+	constexpr size_t MaxRows = 4096;
+	const auto       refuse  = [&](const char* reason) {
+		tail.patch_refused = reason;
+		tail.ordinals.Clear();
+		return false;
+	};
+	const auto original = program.info.buffers.size();
+	if (!TablePatch() || !tail.affine || tail.step == 0u || (tail.step & 3u) != 0u || tail.classes == nullptr ||
+	    tail.table.size() != heap_words.size() || tail.words.empty() || tail.size <= original ||
+	    tail.descriptors.size() != tail.size) {
+		return refuse("shape");
+	}
+	const size_t extent   = tail.words[0];
+	const size_t children = tail.size - original;
+	if (tail.words.size() != 1u + extent + children + 1u || extent > tail.count) return refuse("shape");
+	for (const auto& known: *tail.classes) {
+		if (known.root != resource_index) return refuse("shape");
+	}
+	const size_t step = tail.step / 4u;
+	thread_local std::vector<uint32_t> rows;
+	rows.clear();
+	for (size_t w = 0; w < heap_words.size(); ++w) {
+		if (tail.table[w] == heap_words[w]) continue;
+		const size_t first = w < read_dwords ? 0u : (w - read_dwords) / step + 1u;
+		for (size_t row = first; row <= w / step && row < tail.count; ++row) {
+			if (!rows.empty() && rows.back() >= row) continue;
+			if (rows.size() == MaxRows) return refuse("rows");
+			rows.push_back(static_cast<uint32_t>(row));
+		}
+	}
+	const DescriptorValue null {.dword_count = 4u};
+	const auto candidate_of = [&](const std::vector<uint32_t>& table, size_t row, DescriptorValue& candidate) {
+		candidate     = null;
+		const auto at = row * step;
+		if (at < table.size()) {
+			std::copy_n(table.begin() + static_cast<ptrdiff_t>(at), std::min<size_t>(read_dwords, table.size() - at),
+			            candidate.dwords.begin());
+		}
+		return normalize(candidate);
+	};
+	DescriptorValue candidate;
+	if (tail.ordinals.Empty()) {
+		tail.ordinals.Begin(static_cast<uint32_t>(children));
+		for (size_t row = 0; row < extent; ++row) {
+			if (!candidate_of(tail.table, row, candidate)) return refuse("seed");
+			const auto ordinal = tail.words[1u + row];
+			if ((ordinal == 0u) != (candidate == null)) return refuse("seed");
+			if (ordinal != 0u && !tail.ordinals.Seed(candidate, ordinal)) return refuse("seed");
+		}
+		tail.ordinals.Ready();
+	}
+	thread_local std::vector<uint32_t> touched, numbers;
+	touched.clear();
+	numbers.clear();
+	for (const auto row: rows) {
+		const auto ordinal = row < extent ? tail.words[1u + row] : 0u;
+		if (ordinal == 0u) continue;
+		if (!tail.ordinals.Release(ordinal)) return refuse("seed");
+		touched.push_back(ordinal);
+	}
+	for (const auto row: rows) {
+		if (!candidate_of(heap_words, row, candidate)) return refuse("normalize");
+		uint32_t ordinal = 0;
+		if (!(candidate == null)) {
+			if (row >= extent) return refuse("extent");
+			ordinal = tail.ordinals.Acquire(candidate);
+			if (ordinal == 0u) return refuse("full");
+			touched.push_back(ordinal);
+		}
+		numbers.push_back(ordinal);
+	}
+	std::ranges::sort(touched);
+	touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+	thread_local std::vector<std::pair<DescriptorValue, uint32_t>> values;
+	values.clear();
+	for (const auto ordinal: touched) {
+		const auto* const value = tail.ordinals.Find(ordinal);
+		auto              made  = value != nullptr ? *value : null;
+		ResourceSpecialization::Buffer buffer;
+		if (!FinishBuffer(made, program.info.buffers[resource_index], buffer)) return refuse("class");
+		const auto wanted = LayoutClassOf(resource_index, buffer);
+		const auto found  = std::ranges::lower_bound(*tail.classes, wanted);
+		if (found == tail.classes->end() || !(*found == wanted)) return refuse("class");
+		values.emplace_back(made, static_cast<uint32_t>(found - tail.classes->begin()) |
+		                              ((buffer.packed_stride & 0x3fffu) << 16u));
+	}
+	for (size_t i = 0; i < touched.size(); ++i) {
+		tail.descriptors[original + touched[i] - 1u] = values[i].first;
+		tail.words[1u + extent + touched[i]]         = values[i].second;
+	}
+	for (size_t i = 0; i < rows.size(); ++i) {
+		if (rows[i] < extent) tail.words[1u + rows[i]] = numbers[i];
+	}
+	tail.table.swap(heap_words);
+	tail.known.clear();
+	tail.generation         = ++g_tail_generation;
+	tail.patched            = true;
+	tail.patched_since_full = true;
+	tail.patched_rows       = rows.size();
+	return true;
+}
+
 template <typename Specialization, typename Normalize>
 bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
                                    uint32_t source_index,
@@ -648,7 +945,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
                                    const SrtRuntime& runtime, ResourceSnapshot& snapshot,
                                    std::vector<DescriptorValue>& descriptors,
                                    std::vector<Specialization>&  specializations,
-                                   Normalize&& normalize) {
+                                   Normalize&& normalize, TailMemo* tail = nullptr) {
 	const auto& indirect = *program.descriptor_sources[source_index].indirect_descriptor;
 	const auto  descriptor_bytes = read_dwords * sizeof(uint32_t);
 	const auto& sources = indirect.sources;
@@ -662,25 +959,46 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const auto root_resource = specializations[resource_index];
 	// Tables reach tens of thousands of distinct descriptors and are materialized per dispatch,
 	// so candidates are interned through a hash map instead of a linear search.
-	struct CandidateHash {
-		size_t operator()(const DescriptorValue& value) const {
-			uint64_t hash = 0xcbf29ce484222325ull ^ value.dword_count;
-			for (const auto dword: value.dwords) hash = (hash ^ dword) * 0x100000001b3ull;
-			return static_cast<size_t>(hash ^ (hash >> 32u));
+	using CandidateHash = DescriptorHash;
+	// An open-addressing table kept per thread, with a generation per call instead of a
+	// std::unordered_map built per call (one heap node per candidate, every dispatch). Ordinals
+	// are given in insertion order as before. Not reentrant: calls run one after another.
+	struct InternSlot {
+		uint32_t generation = 0;
+		uint32_t ordinal    = 0;
+	};
+	thread_local std::vector<InternSlot> slots(1024);
+	thread_local uint32_t                generation = 0;
+	if (++generation == 0) {
+		std::fill(slots.begin(), slots.end(), InternSlot {});
+		generation = 1;
+	}
+	thread_local std::vector<uint32_t>   interned; // ordinals interned in this call (for a rehash)
+	interned.clear();
+	const auto slot_of = [&](const DescriptorValue& value) -> InternSlot& {
+		const auto mask = slots.size() - 1u;
+		for (auto at = CandidateHash {}(value) & mask;; at = (at + 1u) & mask) {
+			auto& slot = slots[at];
+			if (slot.generation != generation || descriptors[children_begin + slot.ordinal - 1u] == value) {
+				return slot;
+			}
 		}
 	};
-	std::unordered_map<DescriptorValue, uint32_t, CandidateHash> interned;
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
 		if (candidate == descriptors[resource_index]) return 0u;
+		if (auto& slot = slot_of(candidate); slot.generation == generation) return slot.ordinal;
 		const auto ordinal = static_cast<uint32_t>(descriptors.size() - children_begin + 1u);
-		const auto [found, inserted] = interned.try_emplace(candidate, ordinal);
-		if (inserted) {
-			descriptors.push_back(candidate);
-			auto child = root_resource;
-			child.indirect_root = resource_index;
-			specializations.push_back(child);
+		if ((interned.size() + 1u) * 2u > slots.size()) {
+			slots.assign(slots.size() * 2u, InternSlot {});
+			for (const auto old: interned) slot_of(descriptors[children_begin + old - 1u]) = {generation, old};
 		}
-		return found->second;
+		slot_of(candidate) = {generation, ordinal};
+		interned.push_back(ordinal);
+		descriptors.push_back(candidate);
+		auto child = root_resource;
+		child.indirect_root = resource_index;
+		specializations.push_back(child);
+		return ordinal;
 	};
 	uint64_t table_base = 0;
 	uint64_t table_size = UINT64_MAX; // Scalar addresses have no buffer descriptor bounds.
@@ -758,6 +1076,29 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						break;
 					}
 				}
+			}
+		}
+		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
+			// Why a big table binds all its rows; once per shader.
+			static std::unordered_set<uint64_t> logged;
+			if (byte_keys && !use_selector && table_size / std::max(indirect.table_stride, 1u) > 1024u &&
+			    logged.insert(Common::StallReport::t_materialize_hash).second) {
+				ShaderBufferResource at;
+				const bool decoded = selector != nullptr && DecodeBufferDescriptor(material_value, at);
+				std::fprintf(stderr,
+				             "big table: shader %016llx resource %u read %d written %d selector %d (decoded %d, readable "
+				             "%d, base %llx records %u stride %u offset %u maximum %x rows %d) axis %u first %d mask %d "
+				             "table stride %u maximum %x key count %d pointer %d\n",
+				             static_cast<unsigned long long>(Common::StallReport::t_materialize_hash), resource_index,
+				             program.info.buffers[resource_index].read, program.info.buffers[resource_index].written,
+				             selector != nullptr, decoded, decoded && CanReadIndexedSelector(at, selector->offset),
+				             static_cast<unsigned long long>(decoded ? at.Base48() : 0u), decoded ? at.NumRecords() : 0u,
+				             decoded ? at.Stride() : 0u, selector != nullptr ? selector->offset : 0u,
+				             selector != nullptr ? selector->maximum : 0u,
+				             selector != nullptr && selector->rows.has_value(), indirect.workgroup_axis,
+				             !indirect.selector_first.IsEmpty(), !indirect.selector_mask.IsEmpty(), indirect.table_stride,
+				             indirect.table_maximum.value_or(0u), !indirect.key_count.IsEmpty(),
+				             indirect.pointer_table.has_value());
 			}
 		}
 		if (byte_keys && !use_selector) {
@@ -844,9 +1185,79 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (bulk) {
 				const auto end = std::min<uint64_t>(table_size,
 				    first + uint64_t {count - 1u} * step + uint64_t {read_dwords} * 4u);
-				heap_words.resize((end - first) / 4u);
-				if (!ReadScalarTable(table_base, table_size, first, runtime, heap_words))
-					return read_failed("table read", 0u, 0u, table_base, first, heap_words.size() * sizeof(uint32_t));
+				const auto table_address = (table_base & AddressMask & ~uint64_t {3}) + first;
+				const auto table_words   = static_cast<size_t>((end - first) / 4u);
+				uint64_t known_version = 0;
+				bool     known         = false;
+				if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
+					if (tail != nullptr && !tail->hit && !tail->pending && g_table_version != nullptr &&
+					    children_begin == program.info.buffers.size() && tail->held && tail->root == resource_index &&
+					    tail->first == first && tail->step == step && tail->count == count && tail->affine == affine &&
+					    tail->table.size() == table_words) {
+						known_version = g_table_version(table_address, table_words * sizeof(uint32_t));
+						known = known_version != 0u && std::ranges::any_of(tail->known, [&](const auto& k) {
+							        return k.address == table_address && k.version == known_version;
+						        });
+						if (known && runtime.userdata != nullptr)
+							snapshot.specialization_reads.emplace_back(table_address, table_words * sizeof(uint32_t));
+					}
+				}
+				if (!known) {
+					heap_words.resize(table_words);
+					if (!ReadScalarTable(table_base, table_size, first, runtime, heap_words))
+						return read_failed("table read", 0u, 0u, table_base, first, heap_words.size() * sizeof(uint32_t));
+				}
+				if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
+					if (tail != nullptr && !tail->hit && !tail->pending &&
+					    children_begin == program.info.buffers.size()) {
+						if (tail->held && tail->root == resource_index && tail->first == first &&
+						    tail->step == step && tail->count == count && tail->affine == affine &&
+						    (known || tail->table == heap_words ||
+						     PatchTail(*tail, program, resource_index, read_dwords, heap_words, normalize))) {
+							if (known) {
+								tail->known_hits++;
+							} else if (known_version != 0u) {
+								std::erase_if(tail->known, [&](const auto& k) { return k.address == table_address; });
+								if (tail->known.size() >= 8u) tail->known.erase(tail->known.begin());
+								tail->known.push_back({table_address, known_version});
+							}
+							auto& root = specializations[resource_index];
+							root.indirect_root = resource_index;
+							root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+							root.indirect_search_iterations = 0u;
+							root.runtime_layout = true;
+							auto&      flat = snapshot.flattened_srt;
+							const auto at   = flat.size();
+							const bool kept = tail->flat_data == flat.data() && tail->flat_offset == at &&
+							                  tail->flat_generation == tail->generation &&
+							                  flat.capacity() >= at + tail->words.size();
+							flat.resize(at + tail->words.size());
+							if (!kept) {
+								std::ranges::copy(tail->words, flat.begin() + static_cast<ptrdiff_t>(at));
+								tail->flat_data       = flat.data();
+								tail->flat_offset     = at;
+								tail->flat_generation = tail->generation;
+							}
+							tail->hit = true;
+							return true;
+						}
+						tail->root    = resource_index;
+						tail->first   = first;
+						tail->step    = step;
+						tail->count   = count;
+						tail->affine  = affine;
+						tail->changed_words = 0;
+						if (tail->held && tail->table.size() == heap_words.size()) {
+							for (size_t w = 0; w < heap_words.size(); ++w) tail->changed_words += tail->table[w] != heap_words[w];
+						}
+						tail->table   = heap_words;
+						tail->known.clear();
+						tail->pending = true;
+						tail->ordinals.Clear();
+						tail->patched_since_full = false;
+						tail->flat_data = nullptr;
+					}
+				}
 			}
 			const auto mapping_offset = snapshot.flattened_srt.size();
 			snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
@@ -894,6 +1305,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 
 			if (descriptors.size() == children_begin) {
 				snapshot.flattened_srt.resize(mapping_offset);
+				if (tail != nullptr) tail->flat_data = nullptr;
 			} else {
 				snapshot.flattened_srt[mapping_offset] =
 				    static_cast<uint32_t>(snapshot.flattened_srt.size() - mapping_offset - 1u);
@@ -909,6 +1321,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					if (pointer == nullptr && !program.info.buffers[resource_index].atomic &&
 					    children >= RuntimeLayoutMinCandidates()) {
 						root.runtime_layout = true;
+						NoteRuntimeLayout(program.shader_hash, resource_index, children);
 						auto child = root_resource;
 						child.indirect_root = resource_index;
 						for (auto padded = std::bit_ceil(children); padded > children; --padded) {
@@ -1003,6 +1416,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	}
 	if (descriptors.size() == children_begin) {
 		snapshot.flattened_srt.resize(mapping_offset);
+		if (tail != nullptr) tail->flat_data = nullptr;
 	} else {
 		auto& root                      = specializations[resource_index];
 		root.indirect_root              = resource_index;
@@ -1013,6 +1427,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			const auto children = static_cast<uint32_t>(descriptors.size() - children_begin);
 			if (!program.info.buffers[resource_index].atomic && children >= RuntimeLayoutMinCandidates()) {
 				root.runtime_layout = true;
+				NoteRuntimeLayout(program.shader_hash, resource_index, children);
 				auto child = root_resource;
 				child.indirect_root = resource_index;
 				for (auto padded = std::bit_ceil(children); padded > children; --padded) {
@@ -1768,16 +2183,28 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
-                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+namespace {
+
+bool UsesWorkgroupCount(const DescriptorSource& source) {
+	return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
+}
+
+bool CapturesReads(const ResourcePlan& program, const SrtRuntime& runtime) {
+	return program.capture_specialization_reads || !program.source_reads.empty() ||
+	    (runtime.indirect_args_address != 0u &&
+	     std::ranges::any_of(program.descriptor_sources, UsesWorkgroupCount));
+}
+
+} // namespace
+
+// The body of MaterializeResources. tail: the big-table memo of this plan, or nullptr.
+static bool MaterializeResourcesFull(const ResourcePlan& program, const SrtRuntime& runtime,
+                                     ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
+                                     TailMemo* tail) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
-	const auto uses_workgroup_count = [](const DescriptorSource& source) {
-		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
-	};
-	const bool capture_reads = program.capture_specialization_reads || !program.source_reads.empty() ||
-	    (runtime.indirect_args_address != 0u &&
-	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
+	const auto uses_workgroup_count = UsesWorkgroupCount;
+	const bool capture_reads = CapturesReads(program, runtime);
 	auto& reads = snapshot.specialization_reads;
 	reads = program.source_reads;
 	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
@@ -1851,41 +2278,29 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 					        snapshot.buffers, specialization.buffers,
 					        [&](DescriptorValue& value) {
 						        return NormalizeIndirectBuffer(value, source->indirect_descriptor->indexed, base);
-					        }))
+					        }, tail))
 						return resource_failed("buffer", i, base.source, snapshot.buffers.size());
 				}
 			} else if (!evaluate(base.source, snapshot.buffers[i])) {
 				return false;
 			}
 		}
-		auto&                descriptor_value = snapshot.buffers[i];
-		ShaderBufferResource descriptor;
-		if (!DecodeBufferDescriptor(descriptor_value, descriptor)) {
+		if (!FinishBuffer(snapshot.buffers[i], base, specialization.buffers[i])) {
 			return SpecializationFail(fmt::format("buffer descriptor {} has invalid width", i));
 		}
-		if (descriptor.Type() != 0) {
-			descriptor_value.dwords.fill(0);
-			descriptor = {};
-		}
-		auto       packed_stride = descriptor.PackedStride();
-		const auto stride        = packed_stride & 0x3fffu;
-		const bool swizzle       = stride != 0u && ((packed_stride >> 14u) & 1u) != 0u;
-		if (stride == 0u) {
-			packed_stride &= ~((1u << 14u) | (3u << 16u));
-		} else if (!swizzle) {
-			packed_stride &= ~(3u << 16u);
-		}
-		auto& buffer         = specialization.buffers[i];
-		buffer.packed_stride = packed_stride;
-		buffer.descriptor_format =
-		    base.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid;
-		buffer.descriptor_swizzle = base.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7);
-		buffer.zero_stride_oob    = descriptor.OutOfBounds() == 0u && stride == 0u;
-		buffer.scalar_empty       = base.scalar && descriptor.GetSize() == 0u;
 	}
 	// Runtime-layout tables: each ordinal's word is its layout class among its root's classes,
 	// with the stride in the high half; the candidates' own entries become canonical.
-	{
+	if (tail != nullptr && tail->hit) {
+		// The words and classes are the last full call's; only the root's entry is new.
+		if (specialization.buffers.size() != program.info.buffers.size()) {
+			tail->conflict = true;
+			return false;
+		}
+		auto& root = specialization.buffers[tail->root];
+		root = {.indirect_root = tail->root, .indirect_mapping_offset = root.indirect_mapping_offset,
+		        .runtime_layout = true};
+	} else {
 		auto previous = std::move(specialization.buffer_layout_classes);
 		specialization.buffer_layout_classes.clear();
 		const auto original = static_cast<uint32_t>(program.info.buffers.size());
@@ -1894,17 +2309,25 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			std::vector<uint32_t> ordinals {root};
 			for (uint32_t i = original; i < specialization.buffers.size(); ++i)
 				if (specialization.buffers[i].indirect_root == root) ordinals.push_back(i);
-			const auto class_of = [&](const ResourceSpecialization::Buffer& buffer) {
-				return ResourceSpecialization::BufferLayoutClass {
-				    .root = root, .format = buffer.descriptor_format, .swizzle = buffer.descriptor_swizzle,
-				    .empty = (buffer.packed_stride & 0x3fffu) == 0u};
-			};
+			const auto class_of = [&](const ResourceSpecialization::Buffer& buffer) { return LayoutClassOf(root, buffer); };
 			std::vector<ResourceSpecialization::BufferLayoutClass> classes;
 			for (const auto& known: previous)
 				if (known.root == root) classes.push_back(known);
 			for (const auto i: ordinals) classes.push_back(class_of(specialization.buffers[i]));
 			std::ranges::sort(classes);
 			classes.erase(std::unique(classes.begin(), classes.end()), classes.end());
+			// Each class needs a candidate after the root to represent it (ApplyResourceSpecialization).
+			// A later call with fewer candidates than the classes kept so far starts the list again
+			// from its own classes; if even those do not fit, this call is not specialized.
+			if (classes.size() + 1u > ordinals.size()) {
+				classes.clear();
+				for (const auto i: ordinals) classes.push_back(class_of(specialization.buffers[i]));
+				std::ranges::sort(classes);
+				classes.erase(std::unique(classes.begin(), classes.end()), classes.end());
+				if (classes.size() + 1u > ordinals.size())
+					return SpecializationFail(fmt::format("runtime layout table {} has {} classes for {} candidates",
+					                                      root, classes.size(), ordinals.size()));
+			}
 			const auto mapping = specialization.buffers[root].indirect_mapping_offset;
 			const auto pairs = specialization.buffers[root].indirect_search_iterations != 0u;
 			const auto words = mapping + 1u + snapshot.flattened_srt[mapping] * (pairs ? 2u : 1u);
@@ -2016,6 +2439,317 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
 	return BuildResourceSpecialization(program, snapshot, specialization);
+}
+
+// Memo of a big table's candidates (KYTY_MATERIALIZE_MEMO, on by default). Measured: 98% of the
+// calls of the big-table compute shaders have the same candidates as their last call, but other
+// inputs (SRT words, user data) change on each call, so a memo of the whole call never hits.
+// The SRT walk, the normal buffers, images and samplers run each call. When the table's bytes and
+// geometry equal the last full call's, its candidates (entries after the program's own buffers),
+// mapping words and layout words are kept; they depend on nothing else (NormalizeIndirectBuffer
+// and the layout classes are pure functions of them). Only for a program whose candidates all come
+// from one bulk-read plain table with runtime layouts.
+// KYTY_MATERIALIZE_MEMO_CHECK=1: a hit also runs the full path and logs the first difference.
+namespace {
+
+struct TailMemoStats {
+	uint64_t hits = 0, misses = 0, stores = 0, refused = 0, conflicts = 0, check_differences = 0, unread = 0;
+	// What a miss changed, of the held tables: rows (words) of the table, descriptors by index.
+	uint64_t diff_misses = 0, diff_words = 0, diff_descriptors = 0, diff_small = 0, diff_sizes = 0;
+	uint64_t patched = 0, patched_rows = 0, resized = 0, checked_patched = 0;
+	std::unordered_map<std::string_view, uint64_t> patch_refused;
+};
+
+std::mutex                                         g_memo_mutex; // The map and the counters.
+std::unordered_map<const ResourcePlan*, TailMemo> g_memos;
+TailMemoStats                                      g_memo_stats;
+
+struct MemoSwitches {
+	bool on    = true;
+	bool check = false;
+};
+
+const MemoSwitches& Switches() {
+	static const MemoSwitches switches = [] {
+		MemoSwitches result;
+		if (const char* value = std::getenv("KYTY_MATERIALIZE_MEMO"); value != nullptr && *value == '0') {
+			result.on = false;
+		}
+		if (const char* value = std::getenv("KYTY_MATERIALIZE_MEMO_CHECK"); value != nullptr && *value == '1') {
+			result.check = true;
+		}
+		std::fprintf(stderr, "Materialize memo: %s (KYTY_MATERIALIZE_MEMO), check %s (KYTY_MATERIALIZE_MEMO_CHECK)\n",
+		             result.on ? "on for tables of 1024 or more buffers" : "off", result.check ? "on" : "off");
+		return result;
+	}();
+	return switches;
+}
+
+// KYTY_MATERIALIZE_MEMO_CHECK: logs the first difference between a hit and the full path (first 16).
+void CheckMemo(uint64_t plan_id, const ResourceSnapshot& want, const ResourceSpecialization& want_spec,
+               const ResourceSnapshot& got, const ResourceSpecialization& got_spec) {
+	const char* field = nullptr;
+	if (want.buffers != got.buffers) field = "buffers";
+	else if (want.images != got.images) field = "images";
+	else if (want.samplers != got.samplers) field = "samplers";
+	else if (want.flattened_srt != got.flattened_srt) field = "flattened_srt";
+	else if (want.user_data != got.user_data) field = "user_data";
+	else if (want.specialization_reads != got.specialization_reads) field = "specialization_reads";
+	else if (!(want.uniform_fill == got.uniform_fill)) field = "uniform_fill";
+	else if (!(want_spec == got_spec)) field = "specialization";
+	if (field == nullptr) return;
+	std::scoped_lock lock {g_memo_mutex};
+	if (++g_memo_stats.check_differences > 16u) return;
+	std::fprintf(stderr, "Materialize memo: a hit differs from the full path in %s (plan %llx, %zu vs %zu buffers)\n",
+	             field, static_cast<unsigned long long>(plan_id), want.buffers.size(), got.buffers.size());
+}
+
+// CheckMemo for a patched table. Its numbers differ from a full call's: each row must select the
+// same descriptor and layout word, and all that is not the table must be equal.
+void CheckPatched(const TailMemo& memo, const ResourcePlan& program, const ResourceSnapshot& want,
+                  const ResourceSpecialization& want_spec, const ResourceSnapshot& got,
+                  const ResourceSpecialization& got_spec, bool& reported, const char* note) {
+	const auto  original = program.info.buffers.size();
+	const char* field    = nullptr;
+	bool        resized  = false;
+	const auto  prefix   = [&](const auto& a, const auto& b, size_t count) {
+		return a.size() >= count && b.size() >= count && std::equal(a.begin(), a.begin() + static_cast<ptrdiff_t>(count), b.begin());
+	};
+	if (want.images != got.images) field = "images (patched)";
+	else if (want.samplers != got.samplers) field = "samplers (patched)";
+	else if (want.user_data != got.user_data) field = "user_data (patched)";
+	else if (want.specialization_reads != got.specialization_reads) field = "specialization_reads (patched)";
+	else if (!(want.uniform_fill == got.uniform_fill)) field = "uniform_fill (patched)";
+	else if (!prefix(want.buffers, got.buffers, original)) field = "buffers (patched)";
+	else if (!prefix(want_spec.buffers, got_spec.buffers, original)) field = "specialization (patched)";
+	else if (want_spec.images != got_spec.images || want_spec.samplers != got_spec.samplers ||
+	         want_spec.buffer_layout_classes != got_spec.buffer_layout_classes) field = "specialization (patched)";
+	if (field == nullptr) {
+		const size_t at         = got_spec.buffers[memo.root].indirect_mapping_offset;
+		const auto&  a          = want.flattened_srt;
+		const auto&  b          = got.flattened_srt;
+		const size_t a_extent   = a[at], b_extent = b[at];
+		const size_t a_layouts  = at + 1u + a_extent, b_layouts = at + 1u + b_extent;
+		const size_t a_end      = a_layouts + (want.buffers.size() - original) + 1u;
+		const size_t b_end      = b_layouts + (got.buffers.size() - original) + 1u;
+		resized                 = want_spec.buffers.size() != got_spec.buffers.size();
+		if (!resized && want_spec.buffers != got_spec.buffers) field = "candidate specialization (patched)";
+		if (!prefix(a, b, at) || a_end > a.size() || b_end > b.size() ||
+		    !std::equal(a.begin() + static_cast<ptrdiff_t>(a_end), a.end(), b.begin() + static_cast<ptrdiff_t>(b_end), b.end()) ||
+		    b_end - at != memo.words.size()) {
+			field = "flattened_srt (patched)";
+		}
+		std::vector<uint8_t> used(got.buffers.size() - original + 1u, 0);
+		for (size_t row = 0; field == nullptr && row < memo.count; ++row) {
+			const auto x = row < a_extent ? a[at + 1u + row] : 0u;
+			const auto y = row < b_extent ? b[at + 1u + row] : 0u;
+			if (x > want.buffers.size() - original || y > got.buffers.size() - original || (x == 0u) != (y == 0u)) {
+				field = "mapping (patched)";
+				std::fprintf(stderr, "Materialize memo check: row %zu of %llu, want %u of %zu, got %u of %zu, extents %zu %zu\n", row,
+				             static_cast<unsigned long long>(memo.count), x, want.buffers.size() - original, y,
+				             got.buffers.size() - original, a_extent, b_extent);
+				break;
+			}
+			used[y] = 1;
+			if (x != 0u && want.buffers[original + x - 1u] != got.buffers[original + y - 1u]) field = "row descriptor (patched)";
+			if (a[a_layouts + x] != b[b_layouts + y]) field = "row layout (patched)";
+		}
+		const DescriptorValue null {.dword_count = 4u};
+		for (size_t number = 1; field == nullptr && number < used.size(); ++number) {
+			if (used[number] != 0u) continue;
+			if (got.buffers[original + number - 1u] != null) field = "unused descriptor (patched)";
+			else if (b[b_layouts + number] != b[b_layouts]) field = "unused layout (patched)";
+		}
+	}
+	std::scoped_lock lock {g_memo_mutex};
+	if (note == nullptr) {
+		++g_memo_stats.checked_patched;
+		g_memo_stats.resized += resized;
+	}
+	reported = field != nullptr;
+	if (note != nullptr) {
+		std::fprintf(stderr, "Materialize memo check: %s: %s\n", note, field == nullptr ? "equal" : field);
+		return;
+	}
+	if (field == nullptr) return;
+	if (++g_memo_stats.check_differences > 16u) return;
+	std::fprintf(stderr, "Materialize memo: a hit differs from the full path in %s (plan %llx, %zu vs %zu buffers)\n", field,
+	             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&program)), want.buffers.size(), got.buffers.size());
+}
+
+// After a full call: keeps its table's outputs when the call has the one shape the memo serves.
+bool StoreTail(TailMemo& memo, const ResourcePlan& program, ResourceSnapshot& snapshot,
+               const ResourceSpecialization& specialization) {
+	memo.valid = false;
+	const auto  original = program.info.buffers.size();
+	const auto& buffers  = specialization.buffers;
+	if (!memo.pending || buffers.size() < original + 1024u || snapshot.buffers.size() != buffers.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < original; ++i) {
+		if (buffers[i].runtime_layout != (i == memo.root)) return false;
+	}
+	for (size_t i = original; i < buffers.size(); ++i) {
+		if (buffers[i].indirect_root != memo.root || !buffers[i].runtime_layout) return false;
+	}
+	const auto& root    = buffers[memo.root];
+	const auto  mapping = size_t {root.indirect_mapping_offset};
+	if (root.indirect_search_iterations != 0u || mapping >= snapshot.flattened_srt.size()) return false;
+	const auto count = size_t {1} + snapshot.flattened_srt[mapping] + (buffers.size() - original + 1u);
+	if (mapping + count > snapshot.flattened_srt.size()) return false;
+	memo.words.assign(snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping),
+	                  snapshot.flattened_srt.begin() + static_cast<ptrdiff_t>(mapping + count));
+	memo.snapshot       = &snapshot;
+	memo.specialization = &specialization;
+	memo.size           = buffers.size();
+	memo.generation     = ++g_tail_generation;
+	memo.valid          = true;
+	snapshot.tail_generation = memo.generation;
+	snapshot.tail_first      = static_cast<uint32_t>(original);
+	snapshot.tail_offset     = static_cast<uint32_t>(mapping);
+	snapshot.tail_words      = static_cast<uint32_t>(count);
+	return true;
+}
+
+} // namespace
+
+std::string MaterializeMemoReport() {
+	std::scoped_lock lock {g_memo_mutex};
+	const auto&      s    = g_memo_stats;
+	auto             text = fmt::format("tail hits {} (table not read {}), misses {}, stores {}, refused {}, conflicts {}, check differences {}",
+	                                    s.hits, s.unread, s.misses, s.stores, s.refused, s.conflicts, s.check_differences);
+	text += fmt::format(" | misses with a held table {}: {} table words, {} descriptors changed place or value, in {} at most 64, in {} "
+	                    "another size",
+	                    s.diff_misses, s.diff_words, s.diff_descriptors, s.diff_small, s.diff_sizes);
+	text += fmt::format(" | patched {} ({} rows, another size {}, checked {}), refused", s.patched, s.patched_rows, s.resized, s.checked_patched);
+	if (s.patch_refused.empty()) text += " none";
+	for (const auto& [reason, count]: s.patch_refused) text += fmt::format(" {} {}", reason, count);
+	const auto differences         = s.check_differences;
+	g_memo_stats                   = {};
+	g_memo_stats.check_differences = differences;
+	return text;
+}
+
+void SetTablePatch(bool on) {
+	TablePatch() = on;
+}
+
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
+                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	const auto& switches = Switches();
+	TailMemo*   memo     = nullptr;
+	if (switches.on && program.resource_tracking_complete) {
+		std::scoped_lock lock {g_memo_mutex};
+		if (const auto found = g_memos.find(&program); found != g_memos.end()) {
+			memo = &found->second; // unordered_map nodes stay put.
+		}
+	}
+	if (memo == nullptr) {
+		snapshot.tail_generation = 0;
+		const bool ok = MaterializeResourcesFull(program, runtime, snapshot, specialization, nullptr);
+		if (ok && switches.on && specialization.buffers.size() >= 1024u) {
+			std::scoped_lock lock {g_memo_mutex};
+			g_memos.try_emplace(&program); // The next call stores; the one after can hit.
+		}
+		return ok;
+	}
+	// The memo answers only for the outputs it was made with. They move aside for the call, so it
+	// starts with short vectors and a hit does not touch the candidates.
+	const auto generation = snapshot.tail_generation;
+	const bool usable = memo->valid && memo->snapshot == &snapshot && memo->specialization == &specialization &&
+	                    generation == memo->generation && snapshot.buffers.size() == memo->size &&
+	                    specialization.buffers.size() == memo->size;
+	memo->held     = usable;
+	memo->hit      = false;
+	memo->pending  = false;
+	memo->conflict = false;
+	memo->classes       = &specialization.buffer_layout_classes;
+	memo->patched       = false;
+	memo->patched_rows  = 0;
+	memo->patch_refused = nullptr;
+	if (usable) {
+		snapshot.buffers.swap(memo->descriptors);
+		specialization.buffers.swap(memo->specializations);
+		snapshot.buffers.clear();
+		specialization.buffers.clear();
+	}
+	memo->valid              = false;
+	snapshot.tail_generation = 0;
+	bool ok = MaterializeResourcesFull(program, runtime, snapshot, specialization, memo);
+	if (memo->conflict) {
+		memo->held = memo->hit = memo->pending = false;
+		memo->flat_data = nullptr;
+		{
+			std::scoped_lock lock {g_memo_mutex};
+			++g_memo_stats.conflicts;
+		}
+		ok = MaterializeResourcesFull(program, runtime, snapshot, specialization, nullptr);
+	}
+	if (!ok) return false;
+	if (memo->hit) {
+		std::ranges::copy(snapshot.buffers, memo->descriptors.begin());
+		std::ranges::copy(specialization.buffers, memo->specializations.begin());
+		snapshot.buffers.swap(memo->descriptors);
+		specialization.buffers.swap(memo->specializations);
+		snapshot.tail_generation = memo->generation; // A patch makes a new one.
+		snapshot.tail_offset     = specialization.buffers[memo->root].indirect_mapping_offset;
+		snapshot.tail_words      = static_cast<uint32_t>(memo->words.size());
+		memo->valid              = true;
+		{
+			std::scoped_lock lock {g_memo_mutex};
+			++g_memo_stats.hits;
+			g_memo_stats.patched += memo->patched;
+			g_memo_stats.patched_rows += memo->patched_rows;
+			g_memo_stats.unread += memo->known_hits;
+			memo->known_hits = 0;
+		}
+		if (switches.check) {
+			ResourceSnapshot       want;
+			ResourceSpecialization want_spec;
+			want_spec.buffer_layout_classes = specialization.buffer_layout_classes;
+			if (MaterializeResourcesFull(program, runtime, want, want_spec, nullptr)) {
+				if (memo->patched_since_full) {
+					bool reported = false;
+					CheckPatched(*memo, program, want, want_spec, snapshot, specialization, reported, nullptr);
+					if (reported) {
+						// The game can change a live table between the two reads. Read it again: if the table still
+						// gives `want`, the hit was wrong when it was made (or the change came before the first check).
+						ResourceSnapshot       again;
+						ResourceSpecialization again_spec;
+						again_spec.buffer_layout_classes = specialization.buffer_layout_classes;
+						if (MaterializeResourcesFull(program, runtime, again, again_spec, nullptr)) {
+							bool unused = false;
+							CheckPatched(*memo, program, again, again_spec, snapshot, specialization, unused, "a second full call and the hit");
+							std::fprintf(stderr, "Materialize memo check: a second full call is %s the first\n",
+							             again.buffers == want.buffers && again.flattened_srt == want.flattened_srt ? "equal to" : "not equal to");
+						}
+					}
+				} else {
+					CheckMemo(reinterpret_cast<uintptr_t>(&program), want, want_spec, snapshot, specialization);
+				}
+			}
+		}
+		return true;
+	}
+	const bool stored = StoreTail(*memo, program, snapshot, specialization);
+	std::scoped_lock lock {g_memo_mutex};
+	++g_memo_stats.misses;
+	if (memo->patch_refused != nullptr) ++g_memo_stats.patch_refused[memo->patch_refused];
+	if (memo->held && stored) {
+		auto& s = g_memo_stats;
+		++s.diff_misses;
+		s.diff_words += memo->changed_words;
+		if (memo->descriptors.size() == snapshot.buffers.size()) {
+			uint64_t changed = 0;
+			for (size_t i = program.info.buffers.size(); i < snapshot.buffers.size(); ++i) changed += memo->descriptors[i] != snapshot.buffers[i];
+			s.diff_descriptors += changed;
+			s.diff_small += changed <= 64u;
+		} else {
+			++s.diff_sizes;
+		}
+	}
+	++(stored ? g_memo_stats.stores : g_memo_stats.refused);
+	return true;
 }
 
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
@@ -2381,7 +3115,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_check, srt_grouped, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,

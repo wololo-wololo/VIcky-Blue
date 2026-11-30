@@ -2,10 +2,13 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/profiler.h"
+#include "common/stallReport.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <vk_mem_alloc.h>
@@ -58,8 +61,16 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 
 } // namespace
 
+bool DirectReadEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DIRECT_READ");
+		return value == nullptr || *value != '0';
+	}();
+	return on;
+}
+
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool sparse)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -68,6 +79,19 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
 	buffer_info.usage       = flags;
+	const uint32_t families[] = {graphics.queue_family, graphics.copy_family};
+	if (graphics.copy_queue != nullptr && (usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Download)) {
+		buffer_info.sharingMode           = vk::SharingMode::eConcurrent;
+		buffer_info.queueFamilyIndexCount = 2;
+		buffer_info.pQueueFamilyIndices   = families;
+	}
+
+	if (sparse) {
+		buffer_info.flags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+		EXIT_IF(graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer) != vk::Result::eSuccess);
+		m_device_local = true;
+		return;
+	}
 
 	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	VmaAllocationCreateInfo allocation_info {};
@@ -78,11 +102,36 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	                                     ? VkMemoryPropertyFlags {}
 	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
+	const bool over_budget = graphics.memory_priority && usage == MemoryUsage::DeviceLocal;
+	if (over_budget) {
+		allocation_info.flags &= ~static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
+		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		allocation_info.priority      = 1.0f;
+	}
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	const auto        result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
-	    &native_buffer, &m_allocation, &allocation_result));
+	const auto        create        = [&] {
+		return static_cast<vk::Result>(vmaCreateBuffer(
+		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info, &native_buffer,
+		    &m_allocation, &allocation_result));
+	};
+	auto result = vk::Result::eErrorOutOfDeviceMemory;
+	// Game buffers in video memory that the CPU can read (BufferCache::TryReadDirect). If there is none, as before.
+	if (usage == MemoryUsage::DeviceLocal && cpu_address != 0 && DirectReadEnabled()) {
+		const auto plain = allocation_info;
+		allocation_info.flags |=
+		    VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		result = create();
+		if (result != vk::Result::eSuccess) allocation_info = plain;
+	}
+	if (result != vk::Result::eSuccess) result = create();
+	if (result != vk::Result::eSuccess && over_budget) {
+		allocation_info.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+		allocation_info.requiredFlags = 0;
+		result                        = create();
+	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 	}
@@ -99,6 +148,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	m_device_local = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(size)};
@@ -268,6 +318,7 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 void StreamBuffer::Commit() {
 	if (Usage() != MemoryUsage::Download && m_mapped_size != 0) {
 		Flush(m_offset, m_mapped_size);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::StreamBytes, m_mapped_size);
 	}
 
 	m_offset += m_mapped_size;
@@ -309,6 +360,7 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
 	if (!invalidation_mark.has_value()) {
 		return true;
 	}
+	const Common::StallReport::WaitSiteScope site(Common::StallReport::WaitSite::StreamWrap);
 	while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
 		const auto& watch = watches[wait_cursor];
 		if (!Scheduler().IsFree(watch.tick) && !allow_wait) {

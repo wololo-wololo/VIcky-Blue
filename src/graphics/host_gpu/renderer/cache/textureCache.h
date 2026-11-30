@@ -20,6 +20,7 @@
 #include <mutex>
 #include <type_traits>
 #include <unordered_set>
+#include <span>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -73,11 +74,19 @@ public:
 		return image;
 	}
 	void MarkGpuWritten(ImageId id);
+	// Upstream 6952fe6c: a BC image and a raw block image inside its memory can both stay resident
+	// while image heaps select one of them. Downloads each image written since its first GPU write
+	// was noted, and makes its clean BC aliases upload the result. Run before discovery takes image
+	// heap changes, once the commands of those writes are recorded.
+	void PublishBcAliasWrites();
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	// The same for many writes in [address, address + size), which start at `starts` (ascending).
+	// Returns true when an image starts at one of them.
+	bool InvalidateMemoryFromGPU(uint64_t address, uint64_t size, std::span<const uint64_t> starts);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
@@ -251,6 +260,8 @@ private:
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	void CommitGpuWrite(Image& image);
+	[[nodiscard]] static bool IsCleanBcAlias(const Image& alias, const Image& image);
+	[[nodiscard]] bool HasHeapBcAlias(const Image& image); // Caller holds m_lock.
 	// Caller holds m_lock. Volume layer ranges select depth slices.
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);
@@ -293,9 +304,32 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick                 = 0;
+	// Image heap lookups that free other images (textureCache.cpp).
+	const ImageInfo* m_heap_lookup = nullptr;
+	struct HeapChurn {
+		uint64_t frame = 0, total = 0;
+		uint32_t count = 0, depth_count = 0; // Frees by depth-compare lookups are apart.
+		std::string text;
+	};
+	uint64_t m_heap_depth_stops = 0, m_heap_extent_stops = 0, m_heap_extent_kept = 0, m_bc_kept = 0;
+	std::string m_heap_extent_text;
+	std::vector<GuestRange> m_bc_alias_writes;
+	std::unordered_map<uint64_t, HeapChurn> m_heap_churn;
+	uint64_t m_heap_churn_stops = 0, m_heap_frees = 0, m_other_frees = 0;
+	void NoteHeapFree(ImageId id);
 	bool     m_readback_linear_images  = false;
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;
+
+	// The last FindImage read no color clear state but that which the change counters
+	// (BufferCache::EpochAt) of its metadata range follow, and has no clear left to apply.
+	bool m_clear_settled = false;
+	// Settled only while these bytes of guest memory, which is not tracked, are the same.
+	struct ClearCode {
+		uint64_t address;
+		uint8_t  code;
+	};
+	std::vector<ClearCode> m_clear_codes;
 
 	friend struct TextureCacheTestAccess;
 	friend class BufferCache;

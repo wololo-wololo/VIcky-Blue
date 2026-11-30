@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "graphics/host_gpu/accessBitmap.h"
 
 #include "common/abi.h"
 #include "common/assert.h"
@@ -7,8 +8,11 @@
 #include <xbyak/xbyak.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <intrin.h>
 #include <deque>
 #include <map>
 #include <unordered_set>
@@ -378,11 +382,21 @@ private:
 // plus m_bias, r8 capture cursor.
 class WalkerCompiler {
 public:
-	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code) {}
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code, bool group): m_plan(plan), m_code(code), m_group(group) {}
+	uint32_t Captures() const { return m_captures; }
+	const std::array<uint32_t, 7>& Grouped() const { return m_grouped; }
 
 	void Compile(std::span<const Value> values);
 
 private:
+	// KYTY_WALK_DIRECT=0: faults, as before.
+	static bool DirectReads() {
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_WALK_DIRECT");
+			return value == nullptr || *value != '0';
+		}();
+		return on && g_access_bitmap != nullptr && g_walker_read != nullptr;
+	}
 	enum class Kind : uint8_t { Unknown, Constant, UserData, ShaderBase, Node };
 	struct Operand {
 		Kind     kind  = Kind::Unknown;
@@ -450,6 +464,41 @@ private:
 	void EmitRead(const Node& node);
 	void EmitStrict(const Node& node);
 
+	// Flat reads with one base and constant offsets, which nothing else uses. They are one base
+	// check and one page check, then three instructions a word; a thunk for each word is about 250
+	// bytes of code that runs one time a walk, so it comes from the L3 cache each time.
+	struct Word {
+		Operand  read;
+		uint32_t target = 0; // The flat word, or the scratch offset.
+		bool     flat   = true;
+	};
+	struct Group {
+		std::vector<Word>     words;
+		const Xbyak::Label*   fail = nullptr;
+		int64_t               first = 0, last = 0; // Smallest and largest offset.
+		Xbyak::Label          slow, back;
+	};
+	// Counts the uses of each node as an operand (Groupable needs 1).
+	void CountUses(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
+	               const std::vector<std::vector<Operand>>& descriptors, const std::vector<Operand>& outputs);
+	// The constant offset, or -1 when the read is not groupable.
+	int64_t Groupable(const Operand& read) const;
+	void    EmitWord(const Word& word);
+	void    EmitGroup(Group& group);
+	// Emits the words: a group takes the place of its first word.
+	void    EmitWords(const std::vector<Word>& words, const Xbyak::Label& fail);
+	void    CountKinds();
+	// Nodes that code before this place can have evaluated (with all that they use).
+	void                 Touch(const Operand& operand);
+	std::vector<uint8_t> m_touched;
+	std::vector<uint32_t> m_uses;
+	std::deque<Group>     m_groups;
+	Xbyak::Label          m_page_check;
+	bool                  m_page_check_used = false;
+	bool                  m_group           = false;
+	std::array<uint32_t, 7> m_grouped {};
+	std::vector<uint8_t>    m_in_group;
+
 	ResourcePlan&                                     m_plan;
 	Xbyak::CodeGenerator&                             m_code;
 	std::vector<Value>                                m_masks {Value {}};
@@ -460,7 +509,9 @@ private:
 	// Per user-data base pair of a read, the scratch slot holding the base for the walk.
 	std::map<std::pair<uint64_t, uint64_t>, uint32_t> m_bases;
 	std::deque<Stub>                                  m_stubs;
-	Xbyak::Label                                      m_ret;
+	Xbyak::Label                                      m_ret, m_read_page;
+	bool m_read_page_used = false;
+	bool m_direct         = DirectReads();
 	uint32_t m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
 	bool     m_body = true;
@@ -1026,7 +1077,29 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.ja(zero, Near);
 		}
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
-		c.mov(c.eax, c.dword[c.r10]);
+		if (m_direct) {
+			// A page without host access is read by a call (m_read_page), not by a fault.
+			Xbyak::Label load, done;
+			c.mov(c.rcx, c.r10);
+			c.shr(c.rcx, 17);
+			c.cmp(c.rcx, static_cast<uint32_t>(ACCESS_BITMAP_DWORDS));
+			c.jae(load, Near);
+			c.mov(c.rax, reinterpret_cast<uint64_t>(g_access_bitmap));
+			c.mov(c.eax, c.dword[c.rax + c.rcx * 4]);
+			c.mov(c.ecx, c.r10d);
+			c.shr(c.ecx, 12);
+			c.bt(c.eax, c.ecx);
+			c.jnc(load, Near);
+			c.call(m_read_page);
+			c.bt(c.rax, 32);
+			c.jnc(done, Near);
+			c.L(load);
+			c.mov(c.eax, c.dword[c.r10]);
+			c.L(done);
+			m_read_page_used = true;
+		} else {
+			c.mov(c.eax, c.dword[c.r10]);
+		}
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
 		c.add(c.r8, 8);
@@ -1037,6 +1110,221 @@ void WalkerCompiler::EmitRead(const Node& node) {
 	c.L(zero);
 	c.xor_(c.eax, c.eax);
 	Store(node);
+}
+
+void WalkerCompiler::CountUses(const std::vector<Operand>& conditions, const std::vector<Operand>& reads,
+                               const std::vector<std::vector<Operand>>& descriptors, const std::vector<Operand>& outputs) {
+	m_uses.assign(m_nodes.size(), 0u);
+	const auto use = [&](const Operand& operand) {
+		if (operand.kind == Kind::Node) ++m_uses[operand.value];
+	};
+	const auto all = [&](const std::vector<Operand>& list) {
+		for (const auto& operand: list) use(operand);
+	};
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		const auto& node = m_nodes[index];
+		all(node.args);
+		if (node.result != Operand {Kind::Node, index}) use(node.result);
+	}
+	all(conditions);
+	all(reads);
+	all(outputs);
+	for (const auto& list: descriptors) all(list);
+}
+
+int64_t WalkerCompiler::Groupable(const Operand& read) const {
+	if (read.kind != Kind::Node) return -1;
+	const auto& node = m_nodes[read.value];
+	const auto  op   = node.inst->GetOpcode();
+	if (node.referenced || node.result != read ||
+	    (op != ValueOpcode::LoadAddressU32 && op != ValueOpcode::ReadConstBuffer)) return -1;
+	const size_t words = op == ValueOpcode::ReadConstBuffer ? 5u : 3u;
+	if (node.args.size() != words) return -1;
+	const auto immediate =
+	    static_cast<int64_t>(static_cast<int32_t>(m_plan.memory_info[node.inst->Flags<MemoryFlags>().index].offset)) &
+	    ~int64_t {3};
+	const bool constant = node.args[2].kind == Kind::Constant;
+	const auto offset   = (constant ? int64_t {static_cast<uint32_t>(node.args[2].value) & ~3u} : int64_t {0}) + immediate;
+	return immediate >= 0 && offset < (int64_t {1} << 30u) ? offset : -1;
+}
+
+void WalkerCompiler::EmitWord(const Word& word) {
+	auto& c = m_code;
+	if (word.flat) {
+		c.mov(c.dword[c.rsi + word.target * sizeof(uint32_t)], c.eax);
+	} else {
+		c.mov(c.dword[At(word.target)], c.eax);
+	}
+}
+
+void WalkerCompiler::Touch(const Operand& operand) {
+	if (operand.kind != Kind::Node) return;
+	std::vector<uint64_t> open {operand.value};
+	while (!open.empty()) {
+		const auto index = open.back();
+		open.pop_back();
+		if (std::exchange(m_touched[index], uint8_t {1}) != 0u) continue;
+		const auto& node = m_nodes[index];
+		for (const auto& arg: node.args) {
+			if (arg.kind == Kind::Node) open.push_back(arg.value);
+		}
+		if (node.result.kind == Kind::Node) open.push_back(node.result.value);
+	}
+}
+
+void WalkerCompiler::CountKinds() {
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		const auto& node = m_nodes[index];
+		const auto  self = Operand {Kind::Node, index};
+		const auto  op   = node.inst->GetOpcode();
+		if (node.result != self || (op != ValueOpcode::LoadAddressU32 && op != ValueOpcode::ReadConstBuffer &&
+		                            op != ValueOpcode::LoadBufferU32)) continue;
+		size_t kind = 5;
+		if (m_in_group[index] != 0u) kind = 0;
+		else if (m_uses[index] != 1u) kind = 1;
+		else if (op == ValueOpcode::LoadBufferU32) kind = 2;
+		else if (node.args.size() > 2u && node.args[2].kind != Kind::Constant) kind = 3;
+		else if (Groupable(self) >= 0) kind = 4;
+		++m_grouped[kind];
+	}
+}
+
+void WalkerCompiler::EmitWords(const std::vector<Word>& words, const Xbyak::Label& fail) {
+	struct Draft {
+		const Node*         node = nullptr;
+		std::vector<size_t> members;
+		int64_t             first = 0, last = 0;
+	};
+	std::vector<uint32_t> group_of(words.size(), UINT32_MAX);
+	std::vector<Draft>    drafts;
+	for (size_t i = 0; m_group && m_direct && i < words.size(); ++i) {
+		const auto offset = Groupable(words[i].read);
+		if (offset < 0 || m_touched[words[i].read.value] != 0u) continue;
+		if (std::any_of(words.begin(), words.begin() + static_cast<ptrdiff_t>(i),
+		                [&](const Word& word) { return word.read == words[i].read; })) continue;
+		const auto& node  = m_nodes[words[i].read.value];
+		auto        found = std::ranges::find_if(drafts, [&](const Draft& draft) {
+			if (draft.node->inst->GetOpcode() != node.inst->GetOpcode() || draft.members.size() >= 256u) return false;
+			for (size_t arg = 0; arg < node.args.size(); ++arg) {
+				if (arg == 2u && draft.node->args[arg].kind == Kind::Constant && node.args[arg].kind == Kind::Constant) continue;
+				if (draft.node->args[arg] != node.args[arg]) return false;
+			}
+			// At most two pages.
+			return std::max(draft.last, offset) - std::min(draft.first, offset) < 4000;
+		});
+		if (found == drafts.end()) {
+			drafts.push_back({&node, {}, offset, offset});
+			found = std::prev(drafts.end());
+		}
+		found->members.push_back(i);
+		found->first = std::min(found->first, offset);
+		found->last  = std::max(found->last, offset);
+	}
+	for (uint32_t index = 0; index < drafts.size(); ++index) {
+		if (drafts[index].members.size() < 2u) continue;
+		for (const auto i: drafts[index].members) group_of[i] = index;
+	}
+	for (size_t i = 0; i < words.size(); ++i) {
+		if (group_of[i] == UINT32_MAX) {
+			Fetch(words[i].read, fail);
+			EmitWord(words[i]);
+			Touch(words[i].read);
+			continue;
+		}
+		const auto& draft = drafts[group_of[i]];
+		if (draft.members.front() != i) continue;
+		// The base of the group can use words of the group, and the code since the drafts too.
+		for (const auto& arg: draft.node->args) Touch(arg);
+		std::vector<Word> late, live;
+		for (const auto member: draft.members) (m_touched[words[member].read.value] != 0u ? late : live).push_back(words[member]);
+		for (const auto& word: late) {
+			Fetch(word.read, fail);
+			EmitWord(word);
+		}
+		if (live.empty()) continue;
+		auto& group = m_groups.emplace_back();
+		group.words = std::move(live);
+		group.first = draft.first;
+		group.last  = draft.last;
+		group.fail  = &fail;
+		EmitGroup(group);
+		for (const auto& word: group.words) Touch(word.read);
+	}
+}
+
+void WalkerCompiler::EmitGroup(Group& group) {
+	auto&       c      = m_code;
+	const auto& fail   = *group.fail;
+	const auto& node   = m_nodes[group.words.front().read.value];
+	const auto& args   = node.args;
+	const bool  buffer = node.inst->GetOpcode() == ValueOpcode::ReadConstBuffer;
+	const auto  first = static_cast<size_t>(group.first), last = static_cast<size_t>(group.last);
+	const bool  variable = args[2].kind != Kind::Constant;
+	for (const auto& arg: args) Branch(arg, fail);
+	if (variable) {
+		Load(c.r9, args[2]);
+		c.and_(c.r9d, ~3u);
+	}
+	if (buffer) {
+		// A group with a word out of bounds takes the thunks, which read zero for that word.
+		Xbyak::Label sized;
+		Load(c.r11, args[1]);
+		c.shr(c.r11d, 16);
+		c.and_(c.r11d, 0x3fffu);
+		Load(c.rcx, args[3]);
+		c.test(c.r11d, c.r11d);
+		c.jz(sized, Near);
+		c.imul(c.rcx, c.r11);
+		c.L(sized);
+		if (variable) {
+			c.lea(c.r11, c.ptr[c.r9 + (last + 4u)]);
+			c.cmp(c.rcx, c.r11);
+		} else {
+			c.cmp(c.rcx, static_cast<uint32_t>(last + 4u));
+		}
+		c.jb(group.slow, Near);
+	}
+	if (args[0].kind == Kind::UserData && args[1].kind == Kind::UserData) {
+		c.mov(c.rax, c.qword[At(m_bases.at({args[0].value, args[1].value}))]);
+	} else {
+		Base(args[0], args[1]);
+	}
+	if (variable) {
+		c.add(c.r9, c.rax);
+	} else {
+		c.mov(c.r9, c.rax);
+	}
+	c.lea(c.r10, c.ptr[c.r9 + last]);
+	if (!buffer) {
+		c.mov(c.rcx, c.r10);
+		c.shr(c.rcx, 48);
+		c.jnz(group.slow, Near);
+	}
+	m_page_check_used = true;
+	c.call(m_page_check);
+	c.jc(group.slow, Near);
+	if (last - first >= 4u) {
+		c.lea(c.r10, c.ptr[c.r9 + first]);
+		c.call(m_page_check);
+		c.jc(group.slow, Near);
+	}
+	for (size_t i = 0; i < group.words.size(); ++i) {
+		const auto& word = group.words[i];
+		c.lea(c.r10, c.ptr[c.r9 + static_cast<size_t>(Groupable(word.read))]);
+		c.mov(c.eax, c.dword[c.r10]); // The form that the fault handler completes.
+		EmitWord(word);
+		auto& target = m_nodes[word.read.value];
+		if (m_uses[word.read.value] != 1u) {
+			c.mov(c.qword[At(target.slot)], c.rax);
+			c.mov(c.byte[At(target.state)], 2);
+			target.called = true;
+		}
+		c.mov(c.qword[c.r8 + i * 8u], c.r10);
+		m_in_group[word.read.value] = 1;
+	}
+	c.add(c.r8, static_cast<uint32_t>(group.words.size() * 8u));
+	m_captures += static_cast<uint32_t>(group.words.size());
+	c.L(group.back);
 }
 
 void WalkerCompiler::EmitStrict(const Node& node) {
@@ -1284,6 +1572,19 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		}
 	}
 	for (const auto value: m_outputs) outputs.push_back(Evaluate(value, 0).operand);
+	CountUses(conditions, reads, descriptors, outputs);
+	m_in_group.assign(m_nodes.size(), 0);
+	m_touched.assign(m_nodes.size(), 0);
+	for (const auto& condition: conditions) Touch(condition);
+	// A read that two blocks list is not a group's: the second block would read it again.
+	{
+		std::vector<uint32_t> lists(reads.size(), 0u);
+		for (const auto& block: blocks) {
+			for (const auto slot: block.srt_reads) {
+				if (slot < lists.size() && ++lists[slot] > 1u && reads[slot].kind == Kind::Node) ++m_uses[reads[slot].value];
+			}
+		}
+	}
 	Layout();
 
 	Xbyak::Label pass, fail, reset;
@@ -1359,24 +1660,29 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		}
 	}
 	if (resources) {
-		const auto flat = [&](uint32_t slot) {
-			const auto offset = slot < reads.size() ? m_plan.srt_reads[slot].flat_offset : UINT32_MAX;
-			if (offset >= reads.size()) {
-				c.jmp(fail, Near);
-				return;
+		const auto flats = [&](const std::vector<uint32_t>& slots) {
+			std::vector<Word> words;
+			for (const auto slot: slots) {
+				const auto offset = slot < reads.size() ? m_plan.srt_reads[slot].flat_offset : UINT32_MAX;
+				if (offset >= reads.size()) {
+					c.jmp(fail, Near);
+					return;
+				}
+				words.push_back({reads[slot], offset, true});
 			}
-			Fetch(reads[slot], fail);
-			c.mov(c.dword[c.rsi + offset * sizeof(uint32_t)], c.eax);
+			EmitWords(words, fail);
 		};
 		if (blocks.empty()) {
-			for (uint32_t slot = 0; slot < reads.size(); ++slot) flat(slot);
+			std::vector<uint32_t> slots(reads.size());
+			for (uint32_t slot = 0; slot < reads.size(); ++slot) slots[slot] = slot;
+			flats(slots);
 		}
 		for (uint32_t block = 0; block < blocks.size(); ++block) {
 			if (blocks[block].srt_reads.empty()) continue;
 			Xbyak::Label skip;
 			c.cmp(c.byte[At(m_reach + block)], 0);
 			c.je(skip, Near);
-			for (const auto slot: blocks[block].srt_reads) flat(slot);
+			flats({blocks[block].srt_reads.begin(), blocks[block].srt_reads.end()});
 			c.L(skip);
 		}
 		// A source or image no block lists is always active.
@@ -1407,10 +1713,12 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			const auto known = c.dword[At(source * DescriptorStride + 8u * sizeof(uint32_t))];
 			c.mov(known, 0);
 			Gate(gates[source], skip);
+			std::vector<Word> words;
 			for (uint32_t word = 0; word < descriptors[source].size(); ++word) {
-				Fetch(descriptors[source][word], skip);
-				c.mov(c.dword[At(source * DescriptorStride + word * sizeof(uint32_t))], c.eax);
+				words.push_back({descriptors[source][word],
+				                 static_cast<uint32_t>(source * DescriptorStride + word * sizeof(uint32_t)), false});
 			}
+			EmitWords(words, skip);
 			c.mov(known, 1);
 			c.L(skip);
 		}
@@ -1438,13 +1746,55 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		c.jmp(pass, Near);
 	}
 	m_body = false;
+	CountKinds();
+	for (auto& group: m_groups) {
+		c.L(group.slow);
+		for (const auto& word: group.words) {
+			Fetch(word.read, *group.fail);
+			EmitWord(word);
+		}
+		c.jmp(group.back, Near);
+	}
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
 		if (Thunk(index)) EmitNode(index);
+	}
+	if (m_page_check_used) {
+		// r10 = the address; the carry is set for a page without host access. Uses rcx and r11.
+		Xbyak::Label readable;
+		c.L(m_page_check);
+		c.mov(c.rcx, c.r10);
+		c.shr(c.rcx, 17);
+		c.cmp(c.rcx, static_cast<uint32_t>(ACCESS_BITMAP_DWORDS));
+		c.jae(readable, Near);
+		c.mov(c.r11, reinterpret_cast<uint64_t>(g_access_bitmap));
+		c.mov(c.r11d, c.dword[c.r11 + c.rcx * 4]);
+		c.mov(c.ecx, c.r10d);
+		c.shr(c.ecx, 12);
+		c.bt(c.r11d, c.ecx);
+		c.ret();
+		c.L(readable);
+		c.clc();
+		c.ret();
 	}
 	for (auto& stub: m_stubs) {
 		c.L(stub.entry);
 		Branch(stub.operand, *stub.unknown);
 		c.jmp(stub.back, Near);
+	}
+	if (m_read_page_used) {
+		// r10 = the address; rax = the value. Keeps the other registers of the walker (Windows call).
+		c.L(m_read_page);
+		const std::array kept {c.rcx, c.rdx, c.r8, c.r9, c.r10, c.r11, c.rbx};
+		for (const auto& reg: kept) c.push(reg);
+		c.mov(c.rbx, c.rsp);
+		c.and_(c.rsp, -16);
+		c.sub(c.rsp, 32);
+		c.mov(c.rcx, c.r10);
+		c.mov(c.rax, reinterpret_cast<uint64_t>(g_walker_read));
+		c.call(c.rax);
+		c.mov(c.rsp, c.rbx);
+		for (auto reg = kept.rbegin(); reg != kept.rend(); ++reg) c.pop(*reg);
+		c.ret();
 	}
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures, 0u);
 	m_plan.srt_user_data = m_user_data;
@@ -1455,19 +1805,84 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 } // namespace
 
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
+	const auto flag = [](const char* name, bool otherwise) {
+		const char* value = std::getenv(name);
+		return value == nullptr ? otherwise : *value != '0';
+	};
+	static const bool group = flag("KYTY_WALK_GROUP", true);
+	static const bool check = flag("KYTY_WALK_GROUP_CHECK", false);
+	plan.srt_check.reset();
+	if (group && check) {
+		plan.srt_check = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
+		WalkerCompiler(plan, *plan.srt_check, false).Compile(values);
+	}
 	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
-	WalkerCompiler(plan, *plan.srt_code).Compile(values);
+	WalkerCompiler compiler(plan, *plan.srt_code, group);
+	compiler.Compile(values);
+	plan.srt_grouped = compiler.Grouped();
 }
 
-bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
+bool WalkSrtWords(const ResourcePlan& plan, const SrtRuntime& runtime, uint32_t* flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
-	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	t_running_walker = plan.srt_code.get();
-	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
+	const auto  start = __rdtsc();
+	const auto* end   = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat,
 	                                                     plan.srt_scratch.data(), runtime.shader_base);
 	t_running_walker = nullptr;
+	++g_walks;
+	g_walk_ticks += __rdtsc() - start;
+	if (end != nullptr) g_walk_reads += static_cast<uint64_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
+	for (size_t kind = 0; kind < plan.srt_grouped.size(); ++kind) g_walk_words[kind] += plan.srt_grouped[kind];
+	if (plan.srt_check != nullptr) {
+		const auto            count = end == nullptr ? size_t {0} : static_cast<size_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
+		std::vector<uint64_t> kept  = plan.srt_scratch;
+		std::vector<uint32_t> flats(plan.srt_reads.size(), 0u);
+		t_running_walker     = plan.srt_check.get();
+		const auto* end2     = plan.srt_check->getCode<Walker>()(runtime.user_data.data(), flats.data(), plan.srt_scratch.data(),
+                                                        runtime.shader_base);
+		t_running_walker = nullptr;
+		const auto  count2 = end2 == nullptr ? size_t {0} : static_cast<size_t>(end2 - (plan.srt_scratch.data() + plan.srt_captures / 8u));
+		++g_walk_checked;
+		const auto* first_scratch    = reinterpret_cast<const uint8_t*>(kept.data());
+		const auto* second_scratch   = Scratch(plan);
+		const auto  descriptors_same = [&] {
+			for (size_t source = 0; source < plan.descriptor_sources.size(); ++source) {
+				uint32_t one = 0, two = 0;
+				std::memcpy(&one, first_scratch + source * DescriptorStride + 32u, 4u);
+				std::memcpy(&two, second_scratch + source * DescriptorStride + 32u, 4u);
+				if (one != two || (one != 0u && std::memcmp(first_scratch + source * DescriptorStride,
+				                                            second_scratch + source * DescriptorStride,
+				                                            plan.descriptor_sources[source].dword_count * 4u) != 0)) return false;
+			}
+			return std::memcmp(first_scratch + ActiveOffset(plan), second_scratch + ActiveOffset(plan),
+			                   plan.descriptor_sources.size() + plan.info.images.size()) == 0;
+		};
+		int kind = -1;
+		if ((end == nullptr) != (end2 == nullptr)) kind = 0;
+		else if (end != nullptr) {
+			if (std::memcmp(flats.data(), flat, flats.size() * 4u) != 0) kind = 1;
+			else if (count != count2) kind = 2;
+			else if (!descriptors_same()) kind = 3;
+		}
+		bool same = kind < 0;
+		if (same && count != 0) {
+			std::vector<uint64_t> a(kept.begin() + plan.srt_captures / 8u, kept.begin() + plan.srt_captures / 8u + count);
+			std::vector<uint64_t> b(plan.srt_scratch.begin() + plan.srt_captures / 8u,
+			                        plan.srt_scratch.begin() + plan.srt_captures / 8u + count);
+			std::ranges::sort(a);
+			std::ranges::sort(b);
+			same = a == b;
+			if (!same) kind = 4;
+		}
+		if (!same) {
+			++g_walk_differences;
+			++g_walk_difference_kinds[kind];
+		}
+		plan.srt_scratch = kept;
+		end              = end == nullptr ? nullptr : plan.srt_scratch.data() + plan.srt_captures / 8u + count;
+	}
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.

@@ -3,6 +3,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
+#include "graphics/host_gpu/commandRecorder.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <SDL3/SDL_loadso.h>
@@ -219,6 +220,7 @@ bool Evaluate(vk::CommandBuffer command, Context* context, const Pssr::Request& 
 	ffxDispatchDescUpscale desc {{FFX_API_DISPATCH_DESC_TYPE_UPSCALE, nullptr},
 	                             static_cast<VkCommandBuffer>(command)};
 	SetDispatch(desc, request, inputs, reset, frame_time);
+	CommandRecorder::Drain();
 	ffxContext ffx = context;
 	if (const auto result = g_api.dispatch(&ffx, &desc.header); result != FFX_API_RETURN_OK) {
 		Warn(fmt::format("dispatch failed ({})", result));

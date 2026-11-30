@@ -1,5 +1,6 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/pssr.h"
+#include "graphics/host_gpu/commandRecorder.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 
 #include <SDL3/SDL_loadso.h>
@@ -11,6 +12,9 @@
 #include <tuple>
 #include <utility>
 #include <variant>
+
+// The upscalers drain the command recorder, which these tests do not start.
+void Libs::Graphics::CommandRecorder::Drain() {}
 
 namespace {
 

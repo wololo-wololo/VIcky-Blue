@@ -9,7 +9,7 @@ namespace Common::DebugCounters {
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
 
-// Collect events only while the panel is visible. Relaxed, lock-free atomics keep updates
+// Collect events only while the panel is visible or the FRAMECOST line is on. Relaxed, lock-free atomics keep updates
 // cheap and safe in signal handlers. Rates come from comparing two snapshots.
 enum class Counter {
 	// GPU work.
@@ -52,13 +52,26 @@ enum class Counter {
 	PresentNs, // Includes image acquire and overlay preparation.
 	PresentAcquireNs,
 	OverlayNs,
+	// FRAMECOST (stallReport), any thread.
+	SchedulerFinishes,
+	SchedulerFinishNs,
+	UnmapDrains, // An unmap finished the GPU work first.
+	UnmapDrainNs,
+	// Async compute pipelines (pipelineCache.cpp). Builds run on worker threads; started minus
+	// ready is the number still building.
+	AsyncPipelinesStarted,
+	AsyncPipelinesReady,
+	AsyncPipelineBuildNs, // Worker time, not GPU-thread time.
+	SkippedDispatches,    // Dispatches dropped because their pipeline was still building.
+	StreamBytes,          // Bytes put in the upload stream rings (per-call data: tables, push data).
 	Count
 };
 
 enum class Peak { ShaderCompileNs, PipelineCreateNs, Count };
 
 namespace Detail {
-inline std::atomic<bool>     g_enabled {false};
+inline std::atomic<bool>     g_enabled {false}; // the overlay is visible
+inline std::atomic<bool>     g_logging {false}; // the FRAMECOST line counts too
 inline std::atomic<uint64_t> g_counters[static_cast<int>(Counter::Count)] {};
 inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
 } // namespace Detail
@@ -71,8 +84,19 @@ inline void SetEnabled(bool enabled) noexcept {
 	Detail::g_enabled.store(enabled, std::memory_order_relaxed);
 }
 
+// Counting goes on while the overlay is visible or the FRAMECOST line needs it; Enabled() stays
+// the overlay's switch.
+[[nodiscard]] inline bool Counting() noexcept {
+	return Detail::g_enabled.load(std::memory_order_relaxed) ||
+	       Detail::g_logging.load(std::memory_order_relaxed);
+}
+
+inline void SetLogging(bool logging) noexcept {
+	Detail::g_logging.store(logging, std::memory_order_relaxed);
+}
+
 inline void Add(Counter counter, uint64_t value = 1) noexcept {
-	if (!Enabled()) {
+	if (!Counting()) {
 		return;
 	}
 	Detail::g_counters[static_cast<int>(counter)].fetch_add(value, std::memory_order_relaxed);
@@ -83,10 +107,10 @@ public:
 	explicit ScopedTimer(Counter duration): ScopedTimer(Counter::Count, duration) {}
 	ScopedTimer(Counter count, Counter duration, Peak peak = Peak::Count)
 	    : m_count(count), m_duration(duration), m_peak(peak),
-	      m_start(Enabled() ? std::chrono::steady_clock::now()
-	                        : std::chrono::steady_clock::time_point {}) {}
+	      m_start(Counting() ? std::chrono::steady_clock::now()
+	                         : std::chrono::steady_clock::time_point {}) {}
 	~ScopedTimer() {
-		if (m_start == std::chrono::steady_clock::time_point {} || !Enabled()) {
+		if (m_start == std::chrono::steady_clock::time_point {} || !Counting()) {
 			return;
 		}
 		const auto elapsed =

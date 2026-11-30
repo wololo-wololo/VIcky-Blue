@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
+#include "common/stallReport.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -21,6 +22,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -102,6 +105,7 @@ public:
 		frame->busy = true;
 		m_mutex.Unlock();
 
+		const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::Present);
 		m_scheduler.Wait(frame->present_tick);
 		return frame;
 	}
@@ -323,7 +327,8 @@ struct Presenter::Impl {
 		cache.UpdateImage(image_id);
 		return image;
 	}
-	void Present();
+	// repeat: PresentLastFrame shows the last frame again (system overlay refresh).
+	void Present(bool repeat = false);
 
 	RenderContext&        renderer;
 	WindowContext&        window;
@@ -576,6 +581,7 @@ bool Swapchain::NeedsResize() const {
 Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
+	const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::Present);
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
 	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
 	    m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
@@ -991,7 +997,7 @@ bool Presenter::PresentLastFrame() {
 	if (m_impl->layers[0].frame == nullptr && m_impl->layers[1].frame == nullptr) {
 		return false;
 	}
-	m_impl->Present();
+	m_impl->Present(true);
 	return true;
 }
 
@@ -1039,7 +1045,72 @@ void Presenter::ClearLayer(int bus) {
 	}
 }
 
-void Presenter::Impl::Present() {
+// Frame pacing of the presented frames (stutter shows in the lows, not in the average fps). Every
+// 5 s FRAMETIME prints the average fps and frame time, the 1% low (the average frame time of the
+// slowest 1% of frames, at least one frame), the longest frame, the frame count, t (seconds since
+// start), the frames over 34 ms (a missed 30 Hz vblank) and over 50 ms, blank (frames with no game
+// image) and repeat (the last frame shown again for a system overlay refresh, such as the splash
+// or the touchpad cursor). Repeats are not timed: the frame times are those of new frames only, so
+// fps=0.0 frames=0 means the game showed no new frame in those 5 s. Each frame over 50 ms prints
+// FRAMEHITCH, at most 5 lines per 5 s. Called once per present, under present_mutex.
+static void TrackPresentInterval(bool blank, bool repeat) {
+	using Clock = std::chrono::steady_clock;
+	static std::vector<float> window_ms;
+	static uint32_t           window_blank   = 0;
+	static uint32_t           window_repeat  = 0;
+	static uint32_t           window_hitches = 0;
+	static bool               started        = false;
+	static Clock::time_point  last;
+	static Clock::time_point  window_begin;
+	const auto                now = Clock::now();
+	if (!started) {
+		started      = true;
+		last         = now;
+		window_begin = now;
+		return;
+	}
+	const double t_s = static_cast<double>(SDL_GetTicks()) / 1000.0;
+	if (repeat) {
+		window_repeat++;
+	} else {
+		const float dt = std::chrono::duration<float, std::milli>(now - last).count();
+		last           = now;
+		window_ms.push_back(dt);
+		window_blank += blank ? 1u : 0u;
+		if (dt > 50.0f && window_hitches++ < 5) {
+			Log::WriteToConsoleAndLog(fmt::format("FRAMEHITCH t={:.2f} dt_ms={:.1f}\n", t_s, dt));
+		}
+	}
+	if (now - window_begin < std::chrono::seconds(5)) {
+		return;
+	}
+	const double span_ms = std::chrono::duration<double, std::milli>(now - window_begin).count();
+	window_begin         = now;
+	std::sort(window_ms.begin(), window_ms.end(), std::greater<>());
+	const auto frames    = window_ms.size();
+	const auto low_count = std::min(frames, std::max<size_t>(1, frames / 100));
+	double     low_sum   = 0.0;
+	for (size_t i = 0; i < low_count; i++) {
+		low_sum += window_ms[i];
+	}
+	const auto over = [&](float ms) {
+		return std::count_if(window_ms.begin(), window_ms.end(), [ms](float v) { return v > ms; });
+	};
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "FRAMETIME fps={:.1f} avg_ms={:.2f} low1_ms={:.1f} worst_ms={:.1f} frames={} t={:.0f} "
+	    "over34={} over50={} blank={} repeat={}\n",
+	    1000.0 * static_cast<double>(frames) / span_ms,
+	    frames > 0 ? span_ms / static_cast<double>(frames) : 0.0,
+	    low_count > 0 ? low_sum / static_cast<double>(low_count) : 0.0,
+	    frames > 0 ? window_ms.front() : 0.0f, frames, t_s, over(34.0f), over(50.0f), window_blank,
+	    window_repeat));
+	window_ms.clear();
+	window_blank   = 0;
+	window_repeat  = 0;
+	window_hitches = 0;
+}
+
+void Presenter::Impl::Present(bool repeat) {
 	KYTY_PROFILER_FUNCTION();
 	using Common::DebugCounters::Counter;
 	using Common::DebugCounters::ScopedTimer;
@@ -1090,6 +1161,7 @@ void Presenter::Impl::Present() {
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+		TrackPresentInterval(main_frame == nullptr || main_frame->blank, repeat);
 		return;
 	}
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");

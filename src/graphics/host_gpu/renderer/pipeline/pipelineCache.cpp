@@ -1,4 +1,7 @@
+#include <intrin.h>
+#include "graphics/host_gpu/accessBitmap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -6,6 +9,7 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallReport.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -19,13 +23,16 @@
 #include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
+#include "graphics/shader/shaderBindings.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/memory.h"
 #include "loader/systemContent.h"
 
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -34,13 +41,21 @@
 #include <fmt/format.h>
 #include <limits>
 #include <ranges>
+#include <set>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
 
+// ResourceMaterialization.cpp (memo counters since the last call).
+namespace Libs::Graphics::ShaderRecompiler::IR {
+std::string MaterializeMemoReport();
+} // namespace Libs::Graphics::ShaderRecompiler::IR
+
 namespace Libs::Graphics {
+
+std::string BindMemoReport(); // descriptors.cpp (memo counters since the last call)
 
 namespace {
 
@@ -117,6 +132,110 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 	auto message = fmt::format(format, std::forward<Args>(args)...);
 	message += '\n';
 	Log::WriteToConsoleAndLog(message);
+}
+
+// An unsigned decimal environment value, clamped to [minimum, maximum]; fallback when unset.
+uint32_t EnvU32(const char* name, uint32_t fallback, uint32_t minimum, uint32_t maximum) {
+	const char* text = std::getenv(name);
+	if (text == nullptr || *text == 0) return fallback;
+	return static_cast<uint32_t>(
+	    std::clamp<unsigned long long>(std::strtoull(text, nullptr, 10), minimum, maximum));
+}
+
+// KYTY_NULL_BUFFER_REUSE, set when the cache is made (before the GPU thread looks up modules).
+bool g_null_buffer_reuse = true;
+// KYTY_STRIDE_REUSE: a module serves a call that differs from it only in the stride of buffers
+// that the program never indexes (no idxen, no ADD_TID, no swizzle): the stride does not reach the SPIR-V.
+bool g_stride_reuse = true;
+
+// PROGRAMCOST: per shader, calls, materialize + module match time, bind-buffers time and buffer
+// count, the top 8 logged every 5 s (GPU thread only).
+struct ProgramCostEntry {
+	ShaderType stage          = ShaderType::Unknown;
+	uint64_t   calls          = 0;
+	int64_t    materialize_ns = 0;
+	uint64_t   walks = 0, walk_ticks = 0, walk_reads = 0, walk_calls = 0;
+	int64_t    bind_ns        = 0;
+	uint64_t   binds          = 0;
+	size_t     buffers        = 0;
+	uint64_t   same           = 0; // Calls whose table candidates the tail memo kept.
+	uint64_t   candidates     = 0; // coalesced binds: bound buffers, and ObtainBuffer calls.
+	uint64_t   groups         = 0;
+};
+std::unordered_map<uint64_t, ProgramCostEntry> g_program_costs;
+std::unordered_map<uint64_t, uint64_t>         g_last_tail_generation; // Program -> last call's.
+std::chrono::steady_clock::time_point          g_program_costs_start;
+
+int64_t NanosecondsSince(std::chrono::steady_clock::time_point start) {
+	return (Common::StallReport::FastTime() - start).count();
+}
+
+void ReportProgramCosts() {
+	const auto now = std::chrono::steady_clock::now();
+	if (g_program_costs_start.time_since_epoch().count() == 0) g_program_costs_start = now;
+	if (now - g_program_costs_start < std::chrono::seconds {5}) return;
+	const auto seconds = std::chrono::duration<double>(now - g_program_costs_start).count();
+	g_program_costs_start = now;
+	std::vector<std::pair<uint64_t, ProgramCostEntry>> top(g_program_costs.begin(), g_program_costs.end());
+	g_program_costs.clear();
+	int64_t total_m = 0, total_b = 0;
+	for (const auto& [hash, cost]: top) {
+		total_m += cost.materialize_ns;
+		total_b += cost.bind_ns;
+	}
+	const auto weight = [](const ProgramCostEntry& c) { return c.materialize_ns + c.bind_ns; };
+	const auto count = std::min<size_t>(8, top.size());
+	std::partial_sort(top.begin(), top.begin() + count, top.end(),
+	                  [&](const auto& a, const auto& b) { return weight(a.second) > weight(b.second); });
+	std::string line = fmt::format("PROGRAMCOST {:.1f} s: {} programs, materialize {:.0f} ms, bind buffers {:.0f} ms |",
+	                               seconds, top.size(), total_m / 1e6, total_b / 1e6);
+	for (size_t i = 0; i < count; ++i) {
+		const auto& [hash, c] = top[i];
+		line += fmt::format(" {} {:016x}: {} calls, {} binds, materialize {:.0f} ms, bind {:.0f} ms, {} buffers, {} same, {} candidates, {} groups;",
+		                    ShaderRecompiler::StageName(c.stage), hash, c.calls, c.binds, c.materialize_ns / 1e6,
+		                    c.bind_ns / 1e6, c.buffers, c.same, c.candidates, c.groups);
+	}
+	PipelineCacheLog("{}", line);
+	{
+		// The processor's counter and the clock over the window give the rate.
+		static uint64_t last_ticks = 0;
+		const auto      ticks      = __rdtsc();
+		const double    us_per_tick = last_ticks == 0 ? 0.0 : seconds * 1e6 / static_cast<double>(ticks - last_ticks);
+		last_ticks                  = ticks;
+		ProgramCostEntry all;
+		for (const auto& [hash, c]: top) {
+			all.calls += c.calls;
+			all.walks += c.walks;
+			all.walk_ticks += c.walk_ticks;
+			all.walk_reads += c.walk_reads;
+			all.walk_calls += c.walk_calls;
+		}
+		std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.materialize_ns > b.second.materialize_ns; });
+		int64_t sum = 0;
+		size_t  half = 0, most = 0;
+		for (const auto& [hash, c]: top) {
+			if (sum * 2 < total_m) ++half;
+			if (sum * 10 < total_m * 9) ++most;
+			sum += c.materialize_ns;
+		}
+		std::string costs = fmt::format("WALKCOST {:.1f} s: {} calls, {} walks {:.0f} ms, {} words ({} by a call); half of materialize in {} "
+		                                "programs, 90% in {} | words grouped {}, shared {}, vector {}, variable {}, few {}, other {} | checked {}, check differences {} (result {}, flat {}, count {}, descriptor {}, address {}) |",
+		                                seconds, all.calls, all.walks, all.walk_ticks * us_per_tick / 1e3, all.walk_reads,
+		                                all.walk_calls, half, most, g_walk_words[0], g_walk_words[1], g_walk_words[2],
+		                                g_walk_words[3], g_walk_words[4], g_walk_words[5], g_walk_checked, g_walk_differences,
+		                                g_walk_difference_kinds[0], g_walk_difference_kinds[1], g_walk_difference_kinds[2],
+		                                g_walk_difference_kinds[3], g_walk_difference_kinds[4]);
+		for (auto& words: g_walk_words) words = 0;
+		for (size_t i = 0; i < std::min<size_t>(20, top.size()); ++i) {
+			const auto& [hash, c] = top[i];
+			costs += fmt::format(" {} {:016x}: {} calls {:.1f} ms, walk {:.1f} ms, {} words ({} by a call);",
+			                     ShaderRecompiler::StageName(c.stage), hash, c.calls, c.materialize_ns / 1e6,
+			                     c.walk_ticks * us_per_tick / 1e3, c.walk_reads, c.walk_calls);
+		}
+		PipelineCacheLog("{}", costs);
+	}
+	PipelineCacheLog("MATERIALIZEMEMO {:.1f} s: {}", seconds, ShaderRecompiler::IR::MaterializeMemoReport());
+	PipelineCacheLog("BINDMEMO {:.1f} s: {}", seconds, BindMemoReport());
 }
 
 // Debug aid: KYTY_SKIP_SHADERS="<hex hash>[,<hex hash>...]" drops every dispatch or draw that uses
@@ -239,6 +358,7 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 	call_source->linked->resource_plan.emplace(std::move(resource_plan));
 	// Layout history is indexed by this variant's resource roots.
 	call_source->linked->specialization = std::move(specialization);
+	call_source->linked->stride_free    = std::move(stride_free);
 	ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
 	auto& linked = *call_source->linked;
 	const bool needs_translation = !linked.resource_plan;
@@ -246,24 +366,46 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 	                                  : std::move(*linked.resource_plan);
 	linked.resource_plan.reset();
 	specialization = std::move(linked.specialization);
+	stride_free    = std::move(linked.stride_free);
+	linked.stride_free.clear();
 	// Descriptors and read dependencies belong to this refresh, even for relocated code.
 	if (revision != call_source->revision) resources = {};
 	resource_plan.source_reads = call_source->reads;
 	return needs_translation;
 }
 
+// Candidate.specialization == specialization, without comparing a big table's candidates again
+// when they were equal for the same tail generation.
+bool PipelineCache::Program::SameSpecialization(ShaderModule& candidate) const {
+	const auto  generation = resources.tail_generation;
+	const auto& have       = candidate.specialization;
+	if (generation == 0 || candidate.tail_generation != generation) {
+		if (have != specialization) return false;
+		candidate.tail_generation = generation;
+		return true;
+	}
+	return have.buffers.size() == specialization.buffers.size() &&
+	       std::equal(have.buffers.begin(), have.buffers.begin() + resources.tail_first,
+	                  specialization.buffers.begin()) &&
+	       have.images == specialization.images && have.samplers == specialization.samplers &&
+	       have.buffer_layout_classes == specialization.buffer_layout_classes;
+}
+
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data,
                                                  bool&                                  specialized) {
-	specialized = ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
-	                                                         specialization);
+	{
+		Common::StallReport::CostScope materialize_cost(Common::StallReport::Cost::Materialize);
+		specialized = ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
+		                                                         specialization);
+	}
 	if (!specialized) return nullptr;
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
 		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
-		    candidate.specialization != specialization) {
+		    !SameSpecialization(candidate)) {
 			continue;
 		}
 		if constexpr (HasCalls) {
@@ -271,7 +413,121 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 		}
 		return &candidate;
 	}
+	return FindRelaxed<HasCalls>(push_data);
+}
+
+template <bool HasCalls>
+ShaderModule* PipelineCache::Program::FindRelaxed(ShaderRecompiler::IR::PushData::Window push_data) {
+	if ((!g_null_buffer_reuse && !g_stride_reuse) || modules.empty()) return nullptr;
+	// Null buffers (no address or no size) bind 0 bytes, so every access is out of bounds
+	// whatever stride the module assumes. A module that differs only in the stride of buffers
+	// that are null in this call serves it, instead of a new variant (a full compile and build).
+	// 2 = not yet known; a table's candidates never ask.
+	std::vector<uint8_t> null_buffer(resources.tail_generation != 0 ? size_t {resources.tail_first}
+	                                                                : specialization.buffers.size(), 2);
+	const auto is_null = [&](size_t i) {
+		if (null_buffer[i] == 2) {
+			const auto& value = resources.buffers[i];
+			ShaderBufferResource descriptor;
+			bool null = false;
+			if (value.dword_count == 4u) {
+				std::memcpy(&descriptor, value.dwords.data(), sizeof(descriptor));
+				null = descriptor.Base48() == 0 || descriptor.GetSize() == 0;
+			}
+			null_buffer[i] = null ? 1 : 0;
+		}
+		return null_buffer[i] == 1;
+	};
+	bool stride_only = false;
+	const auto fits = [&](ShaderModule& module) {
+		const auto& other = module.specialization;
+		stride_only = false;
+		if (other.buffers.size() != specialization.buffers.size() ||
+		    specialization.buffers.size() > resources.buffers.size() || other.images != specialization.images ||
+		    other.samplers != specialization.samplers ||
+		    other.buffer_layout_classes != specialization.buffer_layout_classes) {
+			return false;
+		}
+		const auto generation = resources.tail_generation;
+		const auto count      = generation != 0 && module.tail_generation == generation
+		                            ? size_t {resources.tail_first}
+		                            : other.buffers.size();
+		for (size_t i = 0; i < count; ++i) {
+			const auto& want = specialization.buffers[i];
+			const auto& have = other.buffers[i];
+			if (want == have) continue;
+			if (want.runtime_layout || have.runtime_layout ||
+			    want.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
+				return false;
+			}
+			auto relaxed          = want;
+			relaxed.packed_stride = have.packed_stride;
+			if (g_null_buffer_reuse && is_null(i)) {
+				relaxed.zero_stride_oob = have.zero_stride_oob;
+				if (!(relaxed == have)) return false;
+				continue;
+			}
+			// The stride reaches the SPIR-V only through index * stride (idxen or ADD_TID) and the
+			// swizzled address; with neither, any stride gives the same module. zero_stride_oob must match.
+			constexpr uint32_t indexed_bits = (1u << 14u) | (1u << 20u);
+			if (!g_stride_reuse || i >= stride_free.size() || stride_free[i] == 0 ||
+			    ((want.packed_stride | have.packed_stride) & indexed_bits) != 0u || !(relaxed == have)) {
+				return false;
+			}
+			stride_only = true;
+		}
+		// A table's candidates have the runtime layout, so all of them were equal.
+		module.tail_generation = generation;
+		return true;
+	};
+	for (auto& candidate: modules) {
+		const auto& layout = candidate.info.bindings;
+		if (layout.push_data_start_dword !=
+		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) ||
+		    !fits(candidate)) {
+			continue;
+		}
+		if constexpr (HasCalls) {
+			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
+		}
+		static std::atomic<uint64_t> reused {0};
+		static std::atomic<uint64_t> stride_reused {0};
+		if (stride_only) {
+			if (const auto n = stride_reused.fetch_add(1) + 1; n <= 16 || std::has_single_bit(n)) {
+				PipelineCacheLog("Stride reuse: module {:016x} serves a call that differs from it only in the stride "
+				                 "of buffers the shader does not index, no new variant ({} reuses so far)",
+				                 candidate.id, n);
+			}
+		} else if (const auto n = reused.fetch_add(1) + 1; n <= 16 || std::has_single_bit(n)) {
+			PipelineCacheLog("Null buffer reuse: module {:016x} serves a call that differs from it only in null "
+			                 "buffers, no new variant ({} reuses so far)", candidate.id, n);
+		}
+		return &candidate;
+	}
 	return nullptr;
+}
+
+void PipelineCache::Program::ComputeStrideFree(const ShaderRecompiler::IR::Program& translated) {
+	// A buffer is stride-free when no access names it with idxen: without idxen the index is the
+	// constant 0 (translate Memory.cpp), so index * stride folds to 0 in CalculateBufferAddress.
+	stride_free.assign(specialization.buffers.size(), 1);
+	// Buffers of an indirect (GPU-selected) table: the emitter tests packed_stride == 0 for empty
+	// candidates and roots (spirvEmitterMemory.cpp EmitBufferAccess), so their stride matters.
+	const auto& buffers = translated.info.buffers;
+	for (size_t i = 0; i < stride_free.size(); ++i) {
+		if (i >= buffers.size() || buffers[i].source >= translated.descriptor_sources.size() ||
+		    translated.descriptor_sources[buffers[i].source].indirect_descriptor.has_value() ||
+		    !buffers[i].indirect_resources.empty() ||
+		    buffers[i].indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
+			stride_free[i] = 0;
+		}
+	}
+	for (const auto& memory: translated.memory_info) {
+		if (memory.kind == ShaderRecompiler::IR::ResourceKind::Buffer && memory.idxen &&
+		    memory.resource < stride_free.size()) {
+			stride_free[memory.resource] = 0;
+		}
+	}
 }
 
 ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& key,
@@ -296,8 +552,26 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	Common::StallReport::NoteModule(id, stage, key.hash,
+	                                result.spirv.size() * sizeof(*result.spirv.data()));
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+	// One more module for a program that has some: say what differs from the last one, so a log
+	// shows what makes variants. Variants 2-16, then every 16th.
+	if (const auto variant = program.modules.size() + 1; variant > 1 && (variant <= 16 || variant % 16 == 0)) {
+		const auto& last = program.modules.back();
+		auto        why  = ShaderRecompiler::IR::DescribeSpecializationChange(last.specialization,
+		                                                                     program.specialization);
+		if (why.empty() && last.info.bindings.push_data_start_dword != info.bindings.push_data_start_dword) {
+			why = fmt::format("push data start {} -> {}", last.info.bindings.push_data_start_dword,
+			                  info.bindings.push_data_start_dword);
+		}
+		if (why.empty() && !std::ranges::equal(last.function_code, function_code)) {
+			why = "callee code";
+		}
+		PipelineCacheLog("New variant {} of {} {:016x}: {}", variant, stage, key.hash,
+		                 why.empty() ? std::string("same inputs") : why);
+	}
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,
 	    .module         = CompileSPV(result.spirv, m_graphics.device),
@@ -338,6 +612,7 @@ const ShaderModule* PipelineCache::SkipRespecialization(Program& program, uint64
 	EXIT_IF(stage != ShaderType::Compute);
 	if (!program.respecialization_reported) {
 		program.respecialization_reported = true;
+		Common::StallReport::CountSkip();
 		PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} "
 		                 "reason=resource specialization failed on a later use; rendering is "
 		                 "incomplete",
@@ -390,22 +665,45 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		return &module;
 	};
 	bool source_changed = false;
+	ReportProgramCosts();
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) return nullptr;
 		ShaderModule* module      = nullptr;
 		bool          specialized = true;
+		const auto    find_start  = Common::StallReport::FastTime();
+		const auto    walks0 = g_walks, ticks0 = g_walk_ticks, reads0 = g_walk_reads, calls0 = g_walk_calls;
+		Common::StallReport::t_materialize_hash = params.hash;
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data, specialized);
 		} else {
 			module = cached.FindModule<false>(runtime, push_data, specialized);
 		}
+		Common::StallReport::t_materialize_hash = 0;
+		auto& cost = g_program_costs[params.hash];
+		cost.stage = options.stage;
+		++cost.calls;
+		cost.materialize_ns += (Common::StallReport::FastTime() - find_start).count();
+		cost.walks += g_walks - walks0;
+		cost.walk_ticks += g_walk_ticks - ticks0;
+		cost.walk_reads += g_walk_reads - reads0;
+		cost.walk_calls += g_walk_calls - calls0;
+		cost.buffers = cached.specialization.buffers.size();
+		// Big tables: calls whose candidates the tail memo (ResourceMaterialization.cpp) kept.
+		if (const auto generation = cached.resources.tail_generation; generation != 0) {
+			auto& last = g_last_tail_generation[params.hash];
+			cost.same += last == generation ? 1u : 0u;
+			last = generation;
+		}
 		if (!specialized) return SkipRespecialization(cached, params.hash, options.stage);
 		if (module != nullptr) return bind(*module);
 	}
 
 	options.shader_hash     = params.hash;
+	// The stall report shows this compile while it runs (it ends with this function).
+	Common::StallReport::GpuScope stall(Common::StallReport::Activity::Compiling,
+	                                    ShaderRecompiler::StageName(options.stage), params.hash);
 	options.user_data       = user_data;
 	options.back_code       = params.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
@@ -426,6 +724,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		                                    ShaderRecompiler::StageName(options.stage), params.hash));
 		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 		if (source.unsupported_call_pc != UINT32_MAX) {
+			Common::StallReport::CountSkip();
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
 			                 params.hash, source.unsupported_call_pc);
@@ -456,22 +755,28 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    .translations  = 1,
 		}).first;
 		auto& program = entry->second;
-		if (!ShaderRecompiler::IR::MaterializeResources(
-		        program.resource_plan, runtime, program.resources, program.specialization)) {
+		Common::StallReport::CostScope materialize_cost(Common::StallReport::Cost::Materialize);
+		const bool materialized = ShaderRecompiler::IR::MaterializeResources(
+		    program.resource_plan, runtime, program.resources, program.specialization);
+		materialize_cost.End();
+		if (!materialized) {
 			// A compute shader whose resources cannot be specialized is skipped like an
 			// unsupported callable target; graphics stages still stop here.
 			EXIT_IF(options.stage != ShaderType::Compute);
+			Common::StallReport::CountSkip();
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} "
 			                 "reason=resource specialization failed; rendering is incomplete",
 			                 params.hash);
 			program.skip_dispatch = true;
 			return nullptr;
 		}
+		program.ComputeStrideFree(translated.program);
 	} else {
 		++entry->second.translations;
 	}
 	if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		entry->second.stride_free.clear();
 		bool specialized = true;
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data, specialized)) {
 			if (trace)
@@ -481,6 +786,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			return bind(*module);
 		}
 		if (!specialized) return SkipRespecialization(entry->second, params.hash, options.stage);
+		entry->second.ComputeStrideFree(translated.program);
+		if (const auto* module = entry->second.FindRelaxed<true>(push_data)) return bind(*module);
+	} else if (g_stride_reuse && entry->second.stride_free.empty()) {
+		// The first miss of this program in this run; the translation tells which buffers the
+		// shader never indexes, so a stored module may serve this call after all (no compile, no build).
+		auto& program = entry->second;
+		program.ComputeStrideFree(translated.program);
+		const auto* module = program.call_source ? program.FindRelaxed<true>(push_data)
+		                                         : program.FindRelaxed<false>(push_data);
+		if (module != nullptr) return bind(*module);
 	}
 	const auto& module = CompileModule(entry->second, entry->first, options, std::move(translated), push_data);
 	if (trace)
@@ -490,17 +805,170 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	return bind(module);
 }
 
+void NoteProgramBindShape(uint64_t hash, uint64_t candidates, uint64_t groups) {
+	auto& cost = g_program_costs[hash];
+	cost.candidates += candidates;
+	cost.groups += groups;
+}
+
+void NoteProgramBindCost(uint64_t hash, int64_t ns) {
+	auto& cost = g_program_costs[hash];
+	cost.bind_ns += ns;
+	++cost.binds;
+}
+
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
                              const std::filesystem::path&           shader_store)
     : m_graphics(graphics), m_image_heap(image_heap),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	// KYTY_RUNTIME_LAYOUT_MIN: GPU-selected buffer tables with at least this many candidates take
+	// their candidates' layouts from runtime words, so new candidate sets do not make new modules.
+	// Default 4; 256 is the old behaviour. Set before the warm-up, which matches stored modules.
+	const auto threshold = EnvU32("KYTY_RUNTIME_LAYOUT_MIN", 4u, 1u, 65536u);
+	ShaderRecompiler::IR::SetRuntimeLayoutMinCandidates(threshold);
+	// KYTY_NULL_BUFFER_REUSE (1 = on, default): a module that differs only in the stride of buffers that are
+	// null in this call serves it.
+	g_null_buffer_reuse = EnvU32("KYTY_NULL_BUFFER_REUSE", 1u, 0u, 1u) != 0u;
+	PipelineCacheLog("Pipeline cache: null buffer reuse {} (KYTY_NULL_BUFFER_REUSE)", g_null_buffer_reuse ? "on" : "off");
+	g_stride_reuse = EnvU32("KYTY_STRIDE_REUSE", 1u, 0u, 1u) != 0u;
+	PipelineCacheLog("Pipeline cache: stride reuse {} (KYTY_STRIDE_REUSE)", g_stride_reuse ? "on" : "off");
+	PipelineCacheLog("Pipeline cache: buffer tables with {} or more candidates use runtime layouts "
+	                 "(KYTY_RUNTIME_LAYOUT_MIN)",
+	                 threshold);
+	m_fast_build = EnvU32("KYTY_PIPELINE_FAST_BUILD", 0u, 0u, 1u) != 0u;
+	PipelineCacheLog("Pipeline cache: fast unoptimized builds {} (KYTY_PIPELINE_FAST_BUILD)",
+	                 m_fast_build ? "on" : "off");
 	InitializeDriverCache();
 	WarmUp(shader_store);
+	// KYTY_ASYNC_PIPELINES (1 = on): new compute pipelines build on worker threads. A dispatch
+	// waits up to KYTY_ASYNC_WAIT_MS for its pipeline (a driver-cache hit ends in time), then it
+	// and the next dispatches of that pipeline are skipped until the build is done.
+	if (EnvU32("KYTY_ASYNC_PIPELINES", 1u, 0u, 1u) != 0u) {
+		const auto workers = EnvU32("KYTY_ASYNC_WORKERS", 2u, 1u, 16u);
+		m_build_wait       = std::chrono::milliseconds(EnvU32("KYTY_ASYNC_WAIT_MS", 50u, 0u, 60000u));
+		m_builder          = std::make_unique<Common::AsyncJobs>(workers);
+		PipelineCacheLog("Pipeline cache: new compute pipelines build on {} worker threads; a dispatch waits up to "
+		                 "{} ms, then is skipped until its pipeline is ready (KYTY_ASYNC_PIPELINES=1, "
+		                 "KYTY_ASYNC_WORKERS, KYTY_ASYNC_WAIT_MS)",
+		                 workers, m_build_wait.count());
+	} else {
+		PipelineCacheLog("Pipeline cache: new compute pipelines build on the GPU thread (KYTY_ASYNC_PIPELINES=0)");
+	}
+	if (EnvU32("KYTY_ASYNC_GRAPHICS", 1u, 0u, 1u) != 0u) {
+		const auto workers = EnvU32("KYTY_ASYNC_GRAPHICS_WORKERS", 4u, 1u, 16u);
+		m_graphics_wait    = std::chrono::milliseconds(EnvU32("KYTY_ASYNC_GRAPHICS_WAIT_MS", 300u, 0u, 60000u));
+		m_graphics_builder = std::make_unique<Common::AsyncJobs>(workers);
+		PipelineCacheLog("Pipeline cache: new graphics pipelines with a depth attachment and no shader writes build on "
+		                 "{} workers; a draw waits up to {} ms, then is skipped until it is ready (KYTY_ASYNC_GRAPHICS)",
+		                 workers, m_graphics_wait.count());
+	} else {
+		PipelineCacheLog("Pipeline cache: new graphics pipelines build on the GPU thread (KYTY_ASYNC_GRAPHICS=0)");
+	}
+}
+
+void PipelineCache::FinishGraphicsBuild(const GraphicsPipelineKey& key, Pipeline& pipeline) {
+	const auto found = m_graphics_builds.find(key);
+	EXIT_IF(found == m_graphics_builds.end());
+	auto& build = *found->second;
+	if (!build.done.IsSet()) {
+		++build.skipped;
+		++m_graphics_skipped;
+		return;
+	}
+	pipeline = build.pipeline;
+	if (build.skipped != 0u) {
+		PipelineCacheLog("Async graphics: {:016x} ready, built in {:.2f} s; {} draws were skipped in {:.2f} s ({} KB "
+		                 "SPIR-V, {} builds waiting, {} draws skipped in all)",
+		                 build.hash, static_cast<double>(build.build_ns) / 1e9, build.skipped,
+		                 std::chrono::duration<double>(std::chrono::steady_clock::now() - build.start).count(),
+		                 (build.spirv_bytes + 1023u) / 1024u, m_graphics_builds.size() - 1u, m_graphics_skipped);
+	}
+	m_graphics_builds.erase(found);
+	CheckpointDriverCache();
+}
+
+void PipelineCache::PromoteOptimized() {
+	if (m_optimizing == 0u || m_optimized->ready.load(std::memory_order_acquire) == 0u) return;
+	std::scoped_lock lock(m_optimized->mutex);
+	for (const auto& [pipeline, optimized]: m_optimized->finished) {
+		m_replaced_pipelines.push_back(pipeline->pipeline);
+		pipeline->pipeline    = optimized;
+		pipeline->unoptimized = false;
+		--m_optimizing;
+		++m_promoted;
+	}
+	m_optimized->finished.clear();
+	m_optimized->ready.store(0u, std::memory_order_release);
+	CheckpointDriverCache();
+	if (m_optimizing == 0u || m_promoted % 8u == 0u) {
+		PipelineCacheLog("Fast pipelines: {} built unoptimized in {:.1f} s, {} replaced by optimized ones (built in "
+		                 "{:.1f} s on workers), {} waiting",
+		                 m_fast_built, static_cast<double>(m_fast_ns) / 1e9, m_promoted,
+		                 static_cast<double>(m_optimized->build_ns.load()) / 1e9, m_optimizing);
+	}
+}
+
+void PipelineCache::QueueOptimized(Pipeline& pipeline, int64_t fast_ns, std::function<void(Pipeline&)> build) {
+	if (!pipeline.unoptimized) return;
+	if (m_optimizer == nullptr) {
+		m_optimized = std::make_shared<OptimizedBuilds>();
+		m_optimizer = std::make_unique<Common::AsyncJobs>(EnvU32("KYTY_OPTIMIZER_THREADS", 2u, 1u, 16u));
+	}
+	++m_fast_built;
+	m_fast_ns += static_cast<uint64_t>(fast_ns);
+	if (m_fast_built <= 4u || m_fast_built % 16u == 0u) {
+		PipelineCacheLog("Fast pipelines: build {} took {:.2f} s unoptimized ({:.1f} s in all)", m_fast_built,
+		                 static_cast<double>(fast_ns) / 1e9, static_cast<double>(m_fast_ns) / 1e9);
+	}
+	auto layouts     = pipeline;
+	layouts.pipeline = nullptr;
+	// The maps' nodes stay put, so the target stays valid.
+	m_optimizer->Post([target = &pipeline, layouts, build = std::move(build), builds = m_optimized,
+	                   device = m_graphics.device]() mutable {
+		const auto start = std::chrono::steady_clock::now();
+		build(layouts);
+		builds->build_ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+		std::scoped_lock lock(builds->mutex);
+		if (builds->stopping) {
+			device.destroyPipeline(layouts.pipeline, nullptr);
+		} else {
+			builds->finished.emplace_back(target, layouts.pipeline);
+			builds->ready.fetch_add(1u, std::memory_order_release);
+		}
+	});
+	++m_optimizing;
 }
 
 PipelineCache::~PipelineCache() {
+	// Workers use the driver cache and the shader modules, so they stop first.
+	if (m_graphics_builder != nullptr) {
+		const auto dropped = m_graphics_builder->Stop();
+		PipelineCacheLog("Async graphics: at exit, {} pipelines were built on workers, {} not started, {} draws skipped",
+		                 m_graphics_async, dropped, m_graphics_skipped);
+		for (const auto& [key, build]: m_graphics_builds) {
+			if (build->done.IsSet()) m_graphics_pipelines[key] = build->pipeline;
+		}
+		m_graphics_builds.clear();
+		m_graphics_builder.reset();
+	}
+	StopComputeBuilds();
+	if (m_optimizer != nullptr) {
+		PromoteOptimized();
+		{
+			std::scoped_lock lock(m_optimized->mutex);
+			m_optimized->stopping = true;
+			for (const auto& finished: m_optimized->finished) {
+				m_graphics.device.destroyPipeline(finished.second, nullptr);
+			}
+			m_optimized->finished.clear();
+		}
+		m_optimizer->Stop();
+		m_optimizer.reset();
+	}
+	for (const auto pipeline: m_replaced_pipelines) m_graphics.device.destroyPipeline(pipeline, nullptr);
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -517,6 +985,43 @@ PipelineCache::~PipelineCache() {
 		}
 	}
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
+}
+
+void PipelineCache::StopComputeBuilds() {
+	if (m_builder != nullptr) {
+		size_t running = 0;
+		for (const auto& build: m_compute_builds | std::views::values) running += !build->done.IsSet();
+		const auto dropped = m_builder->Stop();
+		if (running != 0u) {
+			PipelineCacheLog("Async pipeline: at exit, {} compute pipelines were still building ({} not started, "
+			                 "dropped)",
+			                 running, dropped);
+		}
+	}
+	// Builds that were skipped and never ran after: work the game asked for and never got.
+	std::vector<std::string> lost;
+	for (const auto& build: m_compute_builds | std::views::values) {
+		if (build->skipped != 0u) {
+			lost.push_back(fmt::format("CS {:016x} ({} skipped, {})", build->hash, build->skipped,
+			                           build->done.IsSet() ? "built, never dispatched again" : "not built"));
+		}
+	}
+	if (!lost.empty()) {
+		std::ranges::sort(lost);
+		const auto shown = std::min<size_t>(lost.size(), 20u);
+		std::string text;
+		for (size_t i = 0; i < shown; ++i) text += (i == 0 ? "" : "; ") + lost[i];
+		PipelineCacheLog("Async pipeline: at exit, {} shaders had dispatches skipped and never ran after: {}{}",
+		                 lost.size(), text, lost.size() > shown ? "; ..." : "");
+	}
+	// Finished builds own Vulkan objects; the destructor destroys them with the others.
+	for (auto& [id, build]: m_compute_builds) {
+		if (build->done.IsSet() && build->pipeline.pipeline != nullptr) {
+			m_compute_pipelines.try_emplace(id, build->pipeline);
+		}
+	}
+	m_compute_builds.clear();
+	m_builder.reset();
 }
 
 void PipelineCache::InitializeDriverCache() {
@@ -794,6 +1299,27 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		pixel_info.object_primitive_id = object_primitive_id;
+		// The guest rejects a hidden pixel before the shader runs, so its storage writes never happen.
+		// Vulkan runs a late-tested shader first. With discard, the early test is exact when nothing is written
+		// to depth or stencil. Only for shaders known to write memory: the others give the same picture.
+		static const bool early_side_effects = EnvU32("KYTY_EARLY_SIDE_EFFECTS", 1u, 0u, 1u) != 0u;
+		if (early_side_effects && !pixel_info.ps_early_z && m_side_effect_pixels.contains(pixel_params.hash)) {
+			const auto& z = context.GetDepthRenderTarget();
+			const auto& dc = context.GetDepthControl();
+			const auto& sm = context.GetStencilMask();
+			const bool  depth_writes   = dc.z_enable && dc.z_write_enable && !z.depth_view.depth_write_disable;
+			const bool  stencil_writes = dc.stencil_enable && !z.depth_view.stencil_write_disable &&
+			                             (sm.stencil_writemask != 0 || (dc.backface_enable && sm.stencil_writemask_bf != 0));
+			pixel_info.ps_early_z = (db.shader_z_behavior == 1 || db.shader_z_behavior == 3 || db.depth_before_shader) &&
+			                        !db.shader_z_export_enable && !db.shader_mask_export_enable && !depth_writes &&
+			                        !stencil_writes;
+			static std::set<uint64_t> logged;
+			if (logged.insert(pixel_params.hash).second) {
+				PipelineCacheLog("Pixel shader {:016x} writes memory: z order {} depth first {} kill {} z export {} depth writes {} stencil writes {} -> early test {}",
+				                 pixel_params.hash, db.shader_z_behavior, db.depth_before_shader, db.shader_kill_enable,
+				                 db.shader_z_export_enable, depth_writes, stencil_writes, pixel_info.ps_early_z);
+			}
+		}
 		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
 			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
 			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
@@ -899,6 +1425,11 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			return;
 		}
 		const auto& pixel_module = *pixel_program;
+		if (HasShaderBufferWrites(pixel_info.stage) || std::ranges::any_of(pixel_module.info.info.images, [](const auto& image) {
+			    return image.written || image.atomic;
+		    })) {
+			m_side_effect_pixels.insert(pixel_params.hash);
+		}
 		for (const auto& output: pixel_module.info.info.outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
@@ -932,6 +1463,7 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets) {
+	PromoteOptimized();
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -1102,6 +1634,54 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
+		if (pipeline.pipeline == nullptr) FinishGraphicsBuild(key, pipeline);
+		return pipeline;
+	}
+
+	// A draw whose result is only geometry can be left out until its pipeline is built.
+	const auto leave_out = [&] {
+		if (m_graphics_builder == nullptr || !with_depth || static_params.patch_control_points != 0u) return false;
+		const auto writes = [](const ShaderStageRuntime& stage) {
+			return HasShaderBufferWrites(stage) || std::ranges::any_of(stage.module->info.info.images, [](const auto& image) {
+				       return image.written || image.atomic;
+			       });
+		};
+		if (std::ranges::any_of(vertex_info, [&](const auto& info) { return writes(info.stage); })) return false;
+		return !ps_active || !writes(ps_input_info.stage);
+	};
+	if (leave_out()) {
+		auto build = std::make_shared<GraphicsBuild>();
+		build->key = key;
+		build->spirv_bytes = 0;
+		for (size_t i = 0; i < stages.size(); i++) {
+			if (stages[i] == nullptr) continue;
+			build->modules[i].emplace(ShaderModule {.id = stages[i]->id, .module = stages[i]->module, .info = stages[i]->info,
+			                                        .rect_parameters = stages[i]->rect_parameters,
+			                                        .mesh_task = stages[i]->mesh_task});
+			build->spirv_bytes += Common::StallReport::ModuleSpirvBytes(stages[i]->id);
+		}
+		build->hash            = stages[0]->info.shader_hash;
+		build->start           = std::chrono::steady_clock::now();
+		m_graphics_builds[key] = build;
+		++m_graphics_async;
+		m_graphics_builder->Post([build, &graphics = m_graphics, driver_cache = m_driver_cache] {
+			const auto start = std::chrono::steady_clock::now();
+			std::array<const ShaderModule*, 4> copies {};
+			for (size_t i = 0; i < copies.size(); i++) {
+				if (build->modules[i]) copies[i] = &*build->modules[i];
+			}
+			CreatePipelineInternal(graphics, build->pipeline, build->key, copies, driver_cache, PipelineBuild::Full);
+			build->build_ns =
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+			build->done.Set();
+		});
+		// GPU-thread time only: the wait for a driver-cache hit.
+		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
+		                                         Common::DebugCounters::Counter::PipelineCreateNs,
+		                                         Common::DebugCounters::Peak::PipelineCreateNs);
+		(void)build->done.WaitFor(m_graphics_wait);
+		StorePipeline(key);
+		FinishGraphicsBuild(key, pipeline);
 		return pipeline;
 	}
 
@@ -1116,7 +1696,32 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		Common::StallReport::GpuScope stall(
+		    Common::StallReport::Activity::CreatingPipeline, "graphics", 0,
+		    Common::StallReport::PickLargestModule(key.stage_ids.data(), key.stage_ids.size()));
+		const auto start = std::chrono::steady_clock::now();
+		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache,
+		                       m_fast_build ? PipelineBuild::Fast : PipelineBuild::Full);
+		if (pipeline.unoptimized) {
+			// The worker gets copies: program module lists may grow while it builds.
+			auto modules = std::make_shared<std::array<std::optional<ShaderModule>, 4>>();
+			for (size_t i = 0; i < stages.size(); i++) {
+				if (stages[i] == nullptr) continue;
+				(*modules)[i].emplace(
+				    ShaderModule {.id = stages[i]->id, .module = stages[i]->module, .info = stages[i]->info,
+				                  .rect_parameters = stages[i]->rect_parameters, .mesh_task = stages[i]->mesh_task});
+			}
+			const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                    std::chrono::steady_clock::now() - start)
+			                    .count();
+			QueueOptimized(pipeline, ns, [this, key, modules](Pipeline& layouts) {
+				std::array<const ShaderModule*, 4> copies {};
+				for (size_t i = 0; i < copies.size(); i++) {
+					if ((*modules)[i]) copies[i] = &*(*modules)[i];
+				}
+				CreatePipelineInternal(m_graphics, layouts, key, copies, m_driver_cache, PipelineBuild::Optimize);
+			});
+		}
 	}
 	StorePipeline(key);
 	CheckpointDriverCache();
@@ -1124,29 +1729,75 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	return pipeline;
 }
 
-PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
-	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
-
+PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
+	PromoteOptimized();
 	const auto& module = *input_info.stage.module;
-
-	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
-	auto& pipeline        = iter->second;
-	if (!inserted) {
-		return pipeline;
+	if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
+		return &found->second;
 	}
+	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
+	using Common::DebugCounters::Counter;
 
-	if (graphics_debug_dump_enabled()) {
-		ShaderDbgDumpInputInfo(input_info);
-	}
-
-	{
-		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
-		                                         Common::DebugCounters::Counter::PipelineCreateNs,
+	auto build = m_compute_builds[module.id];
+	if (build == nullptr) {
+		if (graphics_debug_dump_enabled()) {
+			ShaderDbgDumpInputInfo(input_info);
+		}
+		build = std::make_shared<ComputeBuild>();
+		m_compute_builds[module.id] = build;
+		build->module      = ShaderModule {.id = module.id, .module = module.module, .info = module.info};
+		build->hash        = module.info.shader_hash;
+		build->spirv_bytes = Common::StallReport::ModuleSpirvBytes(module.id);
+		build->start       = std::chrono::steady_clock::now();
+		// The same job runs on a worker or, without workers, here.
+		auto job = [build, &graphics = m_graphics, driver_cache = m_driver_cache,
+		            kind = m_fast_build ? PipelineBuild::Fast : PipelineBuild::Full] {
+			const auto start = std::chrono::steady_clock::now();
+			{
+				Common::DebugCounters::ScopedTimer timer(Counter::AsyncPipelineBuildNs);
+				CreatePipelineInternal(graphics, build->pipeline, build->module, driver_cache, kind);
+			}
+			build->build_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                      std::chrono::steady_clock::now() - start)
+			                      .count();
+			Common::DebugCounters::Add(Counter::AsyncPipelinesReady);
+			build->done.Set();
+		};
+		// GPU-thread time only: the inline build, or the wait for the worker.
+		Common::DebugCounters::ScopedTimer timer(Counter::PipelinesCreated, Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+		Common::StallReport::GpuScope stall(Common::StallReport::Activity::CreatingPipeline, "compute", 0,
+		                                    module.id);
+		Common::DebugCounters::Add(Counter::AsyncPipelinesStarted);
+		if (m_builder == nullptr) {
+			job();
+		} else {
+			m_builder->Post(std::move(job));
+			if (!build->done.WaitFor(m_build_wait)) {
+				PipelineCacheLog("Async pipeline: CS {:016x} not ready after {} ms; its dispatches are skipped until it "
+				                 "is ({} KB SPIR-V)",
+				                 build->hash, m_build_wait.count(), (build->spirv_bytes + 1023u) / 1024u);
+			}
+		}
 	}
+	if (!build->done.IsSet()) {
+		++build->skipped;
+		Common::DebugCounters::Add(Counter::SkippedDispatches);
+		return nullptr;
+	}
+	// Built: this dispatch is the first to use it.
+	auto& pipeline = m_compute_pipelines.try_emplace(module.id, build->pipeline).first->second;
+	if (build->skipped != 0u) {
+		PipelineCacheLog("Async pipeline: CS {:016x} ready, built in {:.2f} s; {} dispatches were skipped, it runs "
+		                 "again after {:.2f} s",
+		                 build->hash, static_cast<double>(build->build_ns) / 1e9, build->skipped,
+		                 std::chrono::duration<double>(std::chrono::steady_clock::now() - build->start).count());
+	}
+	QueueOptimized(pipeline, build->build_ns, [this, build](Pipeline& layouts) {
+		CreatePipelineInternal(m_graphics, layouts, build->module, m_driver_cache, PipelineBuild::Optimize);
+	});
+	m_compute_builds.erase(module.id);
 	CheckpointDriverCache();
-
-	return pipeline;
+	return &pipeline;
 }
 } // namespace Libs::Graphics

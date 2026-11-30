@@ -6,6 +6,7 @@
 
 #include <array>
 #include <compare>
+#include <memory>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -24,10 +25,15 @@ public:
 	KYTY_CLASS_NO_COPY(BlitHelper);
 
 	void ReinterpretColorAsMsDepth(Image& source, Image& destination);
+	// Copies image's texel (0, 0) for FillTarget, which records a draw that fills the bound
+	// single-sample color target with it.
+	void CopyFillTexel(Image& image, vk::Format format, uint32_t level, uint32_t layer);
+	void FillTarget(vk::Format format, vk::Rect2D area);
 	void CopyAtomicShadow(vk::ImageView source, vk::ImageView destination, vk::Extent3D extent,
 	                      uint32_t bits, bool to_shadow, bool is_3d);
 
 private:
+	struct Fill;
 	struct PipelineKey {
 		uint32_t   samples = 1;
 		vk::Format format  = vk::Format::eUndefined;
@@ -41,6 +47,7 @@ private:
 	};
 
 	[[nodiscard]] vk::Pipeline GetPipeline(PipelineKey key);
+	[[nodiscard]] Fill&        GetFill(vk::Format format);
 	[[nodiscard]] vk::Pipeline GetAtomicShadowPipeline(uint32_t bits, bool to_shadow, bool is_3d);
 
 	GraphicContext&         m_graphics;
@@ -50,6 +57,7 @@ private:
 	vk::ShaderModule        m_vertex_shader     = nullptr;
 	vk::ShaderModule        m_fragment_shader   = nullptr;
 	std::vector<Pipeline>   m_pipelines;
+	std::vector<std::unique_ptr<Fill>> m_fills;
 	vk::DescriptorSetLayout          m_atomic_shadow_descriptor_layout = nullptr;
 	vk::PipelineLayout               m_atomic_shadow_pipeline_layout   = nullptr;
 	std::array<vk::Pipeline, 8>      m_atomic_shadow_pipelines {};

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINECACHE_H_
 
 #include "common/abi.h"
+#include "common/asyncJobs.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/file.h"
@@ -17,6 +18,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <functional>
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -26,6 +29,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -125,6 +129,9 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	// Specialization.buffers[tail_first..] equals the program's for this
+	// ResourceSnapshot::tail_generation.
+	uint64_t                                     tail_generation = 0;
 };
 
 // A draw's depth target and its first color_count color targets.
@@ -177,6 +184,10 @@ private:
 	std::jthread m_thread;
 };
 
+// Full: built optimized. Fast: taken from the driver cache, else built unoptimized
+// (Pipeline::unoptimized). Optimize: the optimized build of a Fast one, whose layouts it is given.
+enum class PipelineBuild { Full, Fast, Optimize };
+
 // The owning renderer serializes access, including saves while the GPU is running.
 class PipelineCache {
 public:
@@ -197,6 +208,8 @@ public:
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
+		// Built without optimization; its optimized build replaces `pipeline` when done.
+		bool                    unoptimized           = false;
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
@@ -205,9 +218,12 @@ public:
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
+	// `pipeline` is null while a worker builds it: the caller skips the draw.
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
-	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
+	// Null while the pipeline is still being built on a worker (KYTY_ASYNC_PIPELINES): the caller
+	// skips the dispatch.
+	Pipeline* GetComputePipeline(const ShaderComputeInputInfo& input_info);
 
 private:
 	friend struct PipelineCacheTestAccess;
@@ -223,6 +239,9 @@ private:
 		bool                                         skip_dispatch = false;
 		// Set once a dispatch was skipped because the program no longer specialized.
 		bool                                         respecialization_reported = false;
+		// Per buffer, 1 when no access of the translated program indexes it (no idxen), so
+		// its stride never reaches the SPIR-V. Empty until the program is translated in this run.
+		std::vector<uint8_t>                         stride_free;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		// True only when the selected callee variant needs a resource plan translated.
@@ -233,6 +252,12 @@ private:
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data,
 		                         bool&                                   specialized);
+		// The relaxed second pass of FindModule on the current specialization (null buffers,
+		// stride-free buffers). No materialization.
+		template <bool HasCalls>
+		ShaderModule* FindRelaxed(ShaderRecompiler::IR::PushData::Window push_data);
+		[[nodiscard]] bool SameSpecialization(ShaderModule& candidate) const;
+		void          ComputeStrideFree(const ShaderRecompiler::IR::Program& translated);
 	};
 
 	struct ProgramKey {
@@ -255,18 +280,83 @@ private:
 
 	using ModuleMap = std::unordered_map<uint64_t, const ShaderModule*>;
 
+	// A compute pipeline being built. The worker reads only `module` (a copy of the handle and the
+	// info, since Program::modules can move) and writes `pipeline`, then sets `done`.
+	struct ComputeBuild {
+		ShaderModule       module;
+		uint64_t           hash        = 0;
+		uint64_t           spirv_bytes = 0;
+		Pipeline           pipeline;
+		int64_t            build_ns = 0;
+		Common::Completion done;
+		// GPU thread only.
+		uint32_t                              skipped = 0;
+		std::chrono::steady_clock::time_point start;
+	};
+
 	GraphicContext&                        m_graphics;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
 	std::unordered_map<ProgramKey, Program, ProgramKeyHash> m_program_cache;
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
 	ProgramKey                             m_lookup_key;
+	std::unordered_set<uint64_t>           m_side_effect_pixels; // Pixel shaders that write memory.
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
+	// Compute pipelines still building, or built and not yet dispatched (then moved to
+	// m_compute_pipelines).
+	std::unordered_map<uint64_t, std::shared_ptr<ComputeBuild>>               m_compute_builds;
+	// KYTY_ASYNC_GRAPHICS: pipelines of draws with a depth attachment and without shader writes
+	// build on workers. The worker reads only `modules` and `key` and writes `pipeline`, then sets `done`.
+	struct GraphicsBuild {
+		GraphicsPipelineKey                        key;
+		std::array<std::optional<ShaderModule>, 4> modules;
+		uint64_t                                   hash        = 0;
+		uint64_t                                   spirv_bytes = 0;
+		Pipeline                                   pipeline;
+		int64_t                                    build_ns = 0;
+		Common::Completion                         done;
+		// GPU thread only.
+		uint32_t                              skipped = 0;
+		std::chrono::steady_clock::time_point start;
+	};
+	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<GraphicsBuild>, GraphicsPipelineKeyHash> m_graphics_builds;
+	std::unique_ptr<Common::AsyncJobs> m_graphics_builder;
+	std::chrono::milliseconds          m_graphics_wait {30};
+	uint32_t                           m_graphics_async   = 0;
+	uint64_t                           m_graphics_skipped = 0;
+	// Puts the result of a done build in, or counts a skipped draw.
+	void FinishGraphicsBuild(const GraphicsPipelineKey& key, Pipeline& pipeline);
+	// Null when builds run on the GPU thread (KYTY_ASYNC_PIPELINES=0).
+	std::unique_ptr<Common::AsyncJobs>                                         m_builder;
+	std::chrono::milliseconds                                                  m_build_wait {50};
+	// KYTY_PIPELINE_FAST_BUILD=1 (off by default: the NVIDIA driver builds both the same way): a pipeline no cache holds is built unoptimized first and
+	// optimized on a worker. After `stopping` a build destroys its own pipeline.
+	struct OptimizedBuilds {
+		std::mutex                                      mutex;
+		bool                                            stopping = false;
+		std::vector<std::pair<Pipeline*, vk::Pipeline>> finished;
+		std::atomic_uint32_t                            ready {0};
+		std::atomic_uint64_t                            build_ns {0};
+	};
+	bool                               m_fast_build = false;
+	std::shared_ptr<OptimizedBuilds>   m_optimized;
+	std::unique_ptr<Common::AsyncJobs> m_optimizer;
+	// Optimized builds queued and not promoted yet, and the totals for the log.
+	uint32_t                           m_optimizing = 0;
+	uint32_t                           m_fast_built = 0;
+	uint32_t                           m_promoted   = 0;
+	uint64_t                           m_fast_ns    = 0;
+	// Unoptimized handles replaced; recorded commands may still use them until the cache dies.
+	std::vector<vk::Pipeline>          m_replaced_pipelines;
+	void PromoteOptimized();
+	// An unoptimized `pipeline`: `build` makes its optimized build on a worker, into a copy that
+	// has its layouts.
+	void QueueOptimized(Pipeline& pipeline, int64_t fast_ns, std::function<void(Pipeline&)> build);
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
@@ -281,6 +371,8 @@ private:
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
 	void InitializeDriverCache();
+	// Stops the builders and reports the builds that were not finished or never dispatched.
+	void StopComputeBuilds();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
 	void WriteDriverCache() const;
@@ -314,9 +406,11 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache);
+                            vk::PipelineCache                          driver_cache,
+                            PipelineBuild                              build = PipelineBuild::Full);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache);
+                            const ShaderModule& module, vk::PipelineCache driver_cache,
+                            PipelineBuild build = PipelineBuild::Full);
 
 } // namespace Libs::Graphics
 

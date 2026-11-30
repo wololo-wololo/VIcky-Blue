@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
+#include "common/stallReport.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/fpEnv.h"
@@ -14,6 +15,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/accessBitmap.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
@@ -27,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -634,6 +637,43 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+// The read behind a walker load of a page without host access, by a fault or by a call.
+static bool ReadForWalker(uint64_t address, uint32_t& value, bool fault) {
+	static std::atomic<uint64_t> faults {0}, calls {0}, slow {0}, nanoseconds {0};
+	static std::atomic<int64_t>  report {0};
+	// Two clock reads a call are too much for the calls: only each 4096th one is timed (and reports).
+	if (!fault && (calls.fetch_add(1, std::memory_order_relaxed) & 4095u) != 4095u) {
+		return Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+	}
+	const auto                   start = std::chrono::steady_clock::now();
+	const bool read = Libs::LibKernel::Memory::TryReadBufferBacking(address, &value, sizeof(value));
+	const auto stop = std::chrono::steady_clock::now();
+	const auto cost = std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count();
+	if (fault) faults.fetch_add(1, std::memory_order_relaxed);
+	nanoseconds.fetch_add(static_cast<uint64_t>(cost), std::memory_order_relaxed);
+	if (cost > 20000) slow.fetch_add(1, std::memory_order_relaxed);
+	const auto now  = std::chrono::duration_cast<std::chrono::milliseconds>(stop.time_since_epoch()).count();
+	auto       last = report.load(std::memory_order_relaxed);
+	if (now - last >= 5000 && report.compare_exchange_strong(last, now)) {
+		Log::WriteToConsoleAndLog(fmt::format("WALKFAULT {:.1f} s: {} faults, {} calls, {} over 20 us, reads {:.1f} ms\n",
+		                                      last == 0 ? 0.0 : static_cast<double>(now - last) / 1000.0, faults.exchange(0),
+		                                      calls.exchange(0), slow.exchange(0),
+		                                      static_cast<double>(nanoseconds.exchange(0)) / 1e6));
+	}
+	return read;
+}
+
+static uint64_t WalkerRead(uint64_t address) {
+	uint32_t value = 0;
+	++Libs::Graphics::g_walk_calls;
+	return ReadForWalker(address, value, false) ? uint64_t {value} : uint64_t {1} << 32u;
+}
+
+[[maybe_unused]] static const bool g_walker_read_set = [] {
+	Libs::Graphics::g_walker_read = &WalkerRead;
+	return true;
+}();
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -659,7 +699,8 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// needs no readback. Otherwise the load retries once its fault is handled, or
 			// reads zero.
 			uint32_t value = 0;
-			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
+			const bool read = ReadForWalker(info->r10, value, true);
+			if (!read &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 				return true;
@@ -667,7 +708,10 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
 		}
-		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+		Common::StallReport::t_fault_ip = info->exception_address;
+		const bool handled = Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr);
+		Common::StallReport::t_fault_ip = 0;
+		if (handled) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
 		}

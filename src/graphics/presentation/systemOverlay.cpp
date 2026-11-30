@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
+#include "graphics/host_gpu/commandRecorder.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -1905,6 +1906,8 @@ struct SystemOverlay::Impl {
 		command.beginRendering(rendering);
 		{
 			Common::LockGuard queue_lock(graphics.queue_mutex);
+			// ImGui records and submits with functions of its own.
+			const auto recorder_lock = CommandRecorder::LockQueue();
 			ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(),
 			                                static_cast<VkCommandBuffer>(command));
 		}

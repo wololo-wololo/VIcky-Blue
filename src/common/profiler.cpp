@@ -7,10 +7,29 @@
 #include <cstdio>
 #include <tracy/Tracy.hpp>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h> // IWYU pragma: keep
+#endif
+
 namespace Profiler {
 
 void SetThreadName(const char* name) {
-	if (tracy::ProfilerAvailable() && name != nullptr) {
+	if (name == nullptr) {
+		return;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Always, not only with Tracy: system tools show this name.
+	using SetDescription           = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+	static const auto set_description = reinterpret_cast<SetDescription>(
+	    reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
+	if (set_description != nullptr) {
+		wchar_t wide[64] {};
+		if (MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 63) > 0) {
+			set_description(GetCurrentThread(), wide);
+		}
+	}
+#endif
+	if (tracy::ProfilerAvailable()) {
 		tracy::SetThreadName(name);
 	}
 }

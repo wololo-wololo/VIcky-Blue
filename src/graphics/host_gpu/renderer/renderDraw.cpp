@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
+#include "common/stallReport.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
@@ -16,7 +17,9 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/callMix.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/guestSync.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -45,6 +48,8 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+
+namespace stall = Common::StallReport;
 
 namespace Libs::Graphics {
 
@@ -828,6 +833,7 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
+	stall::CostScope state_cost(stall::Cost::DrawPrograms);
 	m_context.GetImageHeap().BeginDraw();
 	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
 	// Vertex programs the host cannot run are not compiled.
@@ -1092,6 +1098,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		index_end       = (index_source.address + size + 3u) & ~uint64_t {3};
 		(void)m_context.GetBufferCache().FindBuffer(index_begin, index_end - index_begin);
 	}
+	stall::CostScope                 resources_cost(stall::Cost::DrawResources);
 	auto&                            bindings = m_graphics_bindings;
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
@@ -1104,7 +1111,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		descriptor_stages[stage_count++] = &bindings.pixel;
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
+	resources_cost.End();
+	stall::CostScope bind_cost(stall::Cost::DrawBind);
 	PrepareGraphicsBindings(stages, m_targets);
+	bind_cost.End();
+	stall::CostScope      buffers_cost(stall::Cost::DrawBuffers);
 	PreparedVertexBuffers vertex_bindings;
 	PreparedIndexBuffer   index_binding;
 	vk::DeviceAddress     mesh_indices = 0;
@@ -1124,10 +1135,23 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
+	buffers_cost.End();
+	stall::CostScope pipeline_cost(stall::Cost::DrawPipeline);
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	pipeline_cost.End();
 	vk::ImageAspectFlags feedback_aspects;
+	stall::CostScope     targets_cost(stall::Cost::DrawTargets);
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
+	targets_cost.End();
+	if (pipeline.pipeline == nullptr) {
+		// A worker still builds it. A pending clear of the depth runs all the same.
+		if (m_targets.depth.load_clear_aspects) {
+			GuestSync::Get().Before(buffer, true, false, false);
+			buffer.BeginRendering(rendering);
+		}
+		return;
+	}
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
 		const MeshTaskParams params {
@@ -1153,7 +1177,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (!mesh_active) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
+	stall::CostScope commit_cost(stall::Cost::DrawCommit);
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	commit_cost.End();
 	if (!mesh_active) {
 		CommitIndexBuffer(vk_buffer, index_binding);
 	}
@@ -1200,7 +1226,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
 		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
 	}
-	if (shader_write_stages) {
+	GuestSync::Get().Before(buffer, true, static_cast<bool>(shader_write_stages), false);
+	const bool call_barriers = !GuestSync::Enabled();
+	if (call_barriers && shader_write_stages) {
 		// As for dispatches, buffer writes wait for earlier accesses to the memory.
 		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
@@ -1226,7 +1254,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
-	if (shader_write_stages) {
+	if (call_barriers && shader_write_stages) {
 		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
 	}
@@ -1270,11 +1298,17 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
+	CallMix::Scope call_mix(args.indirect.address != 0 ? 'Y' : 'X');
+	stall::CostScope draw_cost(stall::Cost::DrawRest);
+	stall::CostScope pending_cost(stall::Cost::PendingOps);
 	m_context.GetCommandScheduler().PopPendingOperations();
+	pending_cost.End();
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 
+	stall::CostScope lock_cost(stall::Cost::ContextLock);
 	Common::LockGuard lock(m_context.GetMutex());
+	lock_cost.End();
 	if (args.index_count == 0 || (args.instance_count == 0 && args.indirect.address == 0)) {
 		return true;
 	}
@@ -1361,11 +1395,17 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
+	CallMix::Scope call_mix(args.indirect.address != 0 ? 'B' : 'A');
+	stall::CostScope draw_cost(stall::Cost::DrawRest);
+	stall::CostScope pending_cost(stall::Cost::PendingOps);
 	m_context.GetCommandScheduler().PopPendingOperations();
+	pending_cost.End();
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 
+	stall::CostScope lock_cost(stall::Cost::ContextLock);
 	Common::LockGuard lock(m_context.GetMutex());
+	lock_cost.End();
 	if (args.indirect.address == 0 && (args.vertex_count == 0 || args.instance_count == 0)) {
 		return true;
 	}
@@ -1410,6 +1450,8 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		return true;
 	}
 
+	const auto* mix_module = state.ps_input_info.stage.module != nullptr ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
+	call_mix.hash = mix_module->info.shader_hash;
 	const bool rect_list = Prospero::IsRectList(ucfg.GetPrimType());
 	if (rect_list && state.vertex_info[0].buffers_num == 0 &&
 	    state.vertex_info[0].stage.module->info.param_export_mask == 0 &&

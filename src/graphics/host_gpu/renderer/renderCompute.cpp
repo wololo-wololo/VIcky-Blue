@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
+#include "common/stallReport.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
@@ -12,6 +13,10 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/callMix.h"
+#include "graphics/host_gpu/renderer/gpuTimes.h"
+#include "graphics/host_gpu/renderer/guestSync.h"
+#include "graphics/host_gpu/renderer/indirectArgs.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -37,6 +42,8 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+
+namespace stall = Common::StallReport;
 
 namespace Libs::Graphics {
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
@@ -253,6 +260,20 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	}
 	auto& cache = context.GetBufferCache();
 	if (indirect_args != 0) {
+		// The whole buffer serves any count, so the CPU does not wait for the counts. Only
+		// the shader's own workgroups' parts of it are used (KYTY_SHARED_MEMORY_READBACK=1: exact).
+		static const bool readback = [] {
+			const char* value = std::getenv("KYTY_SHARED_MEMORY_READBACK");
+			return value != nullptr && *value == '1';
+		}();
+		if (!readback) {
+			auto& storage = cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
+			bindings.shared_memory = {
+			    storage.Handle(), 0,
+			    std::min<uint64_t>(storage.Size(), context.GetGraphics().GetPhysicalDeviceProperties()
+			                                           .limits.maxStorageBufferRange)};
+			return;
+		}
 		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
 		std::memcpy(input.workgroup_counts, reinterpret_cast<const void*>(indirect_args),
 		            sizeof(input.workgroup_counts));
@@ -301,7 +322,12 @@ static void TraceDispatch(RenderContext& context, uint64_t shader_hash, uint32_t
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
+	CallMix::Scope call_mix('D');
+	call_mix.groups = uint64_t {thread_group_x} * thread_group_y * thread_group_z;
+	stall::CostScope dispatch_cost(stall::Cost::DispatchRest);
+	stall::CostScope pending_cost(stall::Cost::PendingOps);
 	m_context.GetCommandScheduler().PopPendingOperations();
+	pending_cost.End();
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -315,7 +341,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		return;
 	}
 
+	stall::CostScope lock_cost(stall::Cost::ContextLock);
 	Common::LockGuard lock(m_context.GetMutex());
+	lock_cost.End();
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
@@ -359,8 +387,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
 		}
 	}
+	stall::CostScope program_cost(stall::Cost::DispatchProgram);
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	program_cost.End();
+	call_mix.hash = input_info.stage.module->info.shader_hash;
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -383,8 +414,18 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		thread_group_z = input_info.workgroup_counts[2];
 	}
 
+	stall::CostScope pipeline_cost(stall::Cost::DispatchPipeline);
+	auto* const built = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	pipeline_cost.End();
+	if (built == nullptr) {
+		// Its pipeline is still building on a worker (KYTY_ASYNC_PIPELINES): skip the dispatch
+		// before anything is bound or marked GPU-written, as the meta-clear path does.
+		ResetBindings();
+		return;
+	}
+	auto& pipeline = *built;
 	buffer.EndRendering();
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	stall::CostScope bind_cost(stall::Cost::DispatchBind);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -406,9 +447,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	RebindBuffers(bindings);
 
 	const auto vk_buffer = buffer.Handle();
+	bind_cost.End();
+	stall::CostScope commit_cost(stall::Cost::DispatchCommit);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
+	commit_cost.End();
+	GuestSync::Get().Before(buffer, false, true, bindings.shared_memory.buffer != nullptr);
+	const bool call_barriers = !GuestSync::Enabled();
+	if (call_barriers && HasStorageWrites(input_info, bindings)) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -476,6 +522,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	if (GpuTimes::Detailed()) GpuTimes::Get().Stamp(vk_buffer, GpuTimes::Kind::Other, 0);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
@@ -500,7 +547,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
 	// The removed host fence also ordered read-only dispatches before later writers.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (call_barriers) ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (GpuTimes::Detailed()) GpuTimes::Get().Stamp(vk_buffer, GpuTimes::Kind::Dispatch, program.shader_hash);
 	const auto traced_hash = program.shader_hash;
 	ResetBindings();
 	TraceDispatch(m_context, traced_hash, thread_group_x, thread_group_y, thread_group_z);
@@ -510,14 +558,15 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
                                       bool async_compute) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
+	CallMix::Scope call_mix('I');
+	stall::CostScope dispatch_cost(stall::Cost::DispatchRest);
+	stall::CostScope pending_cost(stall::Cost::PendingOps);
 	m_context.GetCommandScheduler().PopPendingOperations();
+	pending_cost.End();
+	stall::CostScope lock_cost(stall::Cost::ContextLock);
 	Common::LockGuard lock(m_context.GetMutex());
-	vk::DispatchIndirectCommand args {};
-	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
-	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
-	    (args.x == 0 || args.y == 0 || args.z == 0)) {
-		return;
-	}
+	lock_cost.End();
+	if (IndirectArgs::Get().Empty(m_context, args_addr, sizeof(vk::DispatchIndirectCommand), 1, true)) return;
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
@@ -525,10 +574,23 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
+	stall::CostScope program_cost(stall::Cost::DispatchProgram);
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	program_cost.End();
+	call_mix.hash = input_info.stage.module->info.shader_hash;
+	stall::CostScope pipeline_cost(stall::Cost::DispatchPipeline);
+	auto* const built = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	pipeline_cost.End();
+	if (built == nullptr) {
+		// Its pipeline is still building on a worker (KYTY_ASYNC_PIPELINES): skip the dispatch
+		// before anything is bound or marked GPU-written, as the meta-clear path does.
+		ResetBindings();
+		return;
+	}
+	auto& pipeline = *built;
 	buffer.EndRendering();
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	stall::CostScope bind_cost(stall::Cost::DispatchBind);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
@@ -549,16 +611,23 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
 	RebindBuffers(bindings);
+	bind_cost.End();
+	stall::CostScope commit_cost(stall::Cost::DispatchCommit);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	commit_cost.End();
 	const auto vk_buffer = buffer.Handle();
-	if (HasStorageWrites(input_info, bindings)) {
+	GuestSync::Get().Before(buffer, false, true, bindings.shared_memory.buffer != nullptr);
+	const bool call_barriers = !GuestSync::Enabled();
+	if (call_barriers && HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	if (GpuTimes::Detailed()) GpuTimes::Get().Stamp(vk_buffer, GpuTimes::Kind::Other, 0);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (call_barriers) ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (GpuTimes::Detailed()) GpuTimes::Get().Stamp(vk_buffer, GpuTimes::Kind::Dispatch, program.shader_hash);
 	const auto traced_hash = program.shader_hash;
 	ResetBindings();
 	TraceDispatch(m_context, traced_hash, ~0u, ~0u, ~0u);

@@ -2,7 +2,9 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallReport.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -13,6 +15,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstdlib>
+#include <fmt/format.h>
 #include <iterator>
 #include <xxhash.h>
 
@@ -122,6 +127,39 @@ ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
 	allocate.pSetLayouts        = &m_layout;
 	EXIT_IF(graphics.device.allocateDescriptorSets(&allocate, &m_set) != vk::Result::eSuccess);
 	graphics.image_heap_layout = m_layout;
+	// KYTY_HEAP_INDEX_CHECK=1: each change lookup also scans every element and logs a difference.
+	if (const char* memo = std::getenv("KYTY_HEAP_DCC_MEMO"); memo != nullptr && *memo == '0') {
+		m_dcc_memo = false;
+	}
+	if (const char* precise = std::getenv("KYTY_HEAP_PRECISE"); precise != nullptr && *precise == '0') {
+		m_precise = false;
+	}
+	if (const char* check = std::getenv("KYTY_HEAP_PRECISE_CHECK"); check != nullptr && *check == '1') {
+		m_precise_check = true;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("Image heap: precise retry {} (KYTY_HEAP_PRECISE), check {} (KYTY_HEAP_PRECISE_CHECK)\n",
+	                                      m_precise ? "on" : "off", m_precise_check ? "on" : "off"));
+	if (const char* check = std::getenv("KYTY_HEAP_DCC_CHECK"); check != nullptr && *check == '1') {
+		m_dcc_check = true;
+	}
+	if (const char* check = std::getenv("KYTY_HEAP_INDEX_CHECK"); check != nullptr && *check == '1') {
+		m_check_index = true;
+		Log::WriteToConsoleAndLog(
+		    "Image heap: change index check on (KYTY_HEAP_INDEX_CHECK=1), each lookup also scans\n");
+	}
+	// KYTY_HEAP_REPOINT_FULL=1: Repoint scans every slot of every view.
+	// KYTY_HEAP_REPOINT_CHECK=1: after each Repoint, a scan logs slots that still select a marked
+	// element.
+	if (const char* full = std::getenv("KYTY_HEAP_REPOINT_FULL"); full != nullptr && *full == '1') {
+		m_full_repoint = true;
+	}
+	if (const char* check = std::getenv("KYTY_HEAP_REPOINT_CHECK"); check != nullptr && *check == '1') {
+		m_check_repoint = true;
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Image heap: repoint {} (KYTY_HEAP_REPOINT_FULL), check {} (KYTY_HEAP_REPOINT_CHECK)\n",
+	    m_full_repoint ? "scans every slot" : "visits the slots of marked elements",
+	    m_check_repoint ? "on" : "off"));
 	// Slot word 0 selects element 0, which stays a null image.
 	m_elements.emplace_back();
 	m_writes.push_back({0u, {nullptr, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal}});
@@ -190,6 +228,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		                                                  .count   = count,
 		                                                  .limit   = limit,
 		                                                  .profile = profile});
+		m_views.insert(created.get()); // Before UpdateProbes, whose slot lists check it.
 		created->slots.resize(bytes / 4u + 1u);
 		created->buffer = SlotBuffer(m_context, bytes);
 		UpdateProbes(*created, 0u, bytes);
@@ -324,7 +363,30 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 void ImageHeap::Assign(View& view, size_t slot, uint32_t entry) {
 	const auto previous = std::exchange(view.slots[slot], entry);
 	Release(previous);
-	if (previous != entry) Widen(view.dirty_begin, view.dirty_end, slot, slot + 1u);
+	if (previous != entry) {
+		Widen(view.dirty_begin, view.dirty_end, slot, slot + 1u);
+		if (const auto index = entry & ElementMask; index != 0u) NoteSlot(view, slot, index);
+	}
+}
+
+// Adds the slot to the element's list. A list that grew past twice its element's references
+// drops the entries that no longer select it, and duplicates.
+void ImageHeap::NoteSlot(View& view, size_t slot, uint32_t index) {
+	if (index >= m_where.size()) m_where.resize(std::max<size_t>(m_elements.size(), index + 1u));
+	auto& list = m_where[index];
+	list.push_back({&view, static_cast<uint32_t>(slot)});
+	if (list.size() <= 2u * m_elements[index].refs + 16u) return;
+	std::erase_if(list, [&](const SlotRef& ref) {
+		return !m_views.contains(ref.view) || ref.slot >= ref.view->slots.size() ||
+		       (ref.view->slots[ref.slot] & ElementMask) != index;
+	});
+	std::ranges::sort(list, [](const SlotRef& a, const SlotRef& b) {
+		return a.view != b.view ? std::less<> {}(a.view, b.view) : a.slot < b.slot;
+	});
+	const auto [first, last] = std::ranges::unique(list, [](const SlotRef& a, const SlotRef& b) {
+		return a.view == b.view && a.slot == b.slot;
+	});
+	list.erase(first, last);
 }
 
 uint32_t ImageHeap::Intern(View& view, uint32_t kind, const Key& key) {
@@ -365,8 +427,9 @@ void ImageHeap::Release(uint32_t entry) {
 void ImageHeap::Retire() {
 	if (m_released.empty()) return;
 	const auto released = [&](uint32_t index) { return m_elements[index].refs == 0u; };
-	std::erase_if(m_held, released);
-	std::erase_if(m_dcc, released);
+	std::erase_if(m_held, [&](const HeldElement& held) { return released(held.index); });
+	std::erase_if(m_dcc, [&](const DccElement& dcc) { return released(dcc.index); });
+	m_dcc_quick = false;
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) m_retired.emplace_back(tick, index);
 	m_released.clear();
@@ -376,29 +439,162 @@ void ImageHeap::Retire() {
 void ImageHeap::Mark(uint32_t index, State state) {
 	auto& element = m_elements[index];
 	element.state = state;
+	m_dcc_quick   = false;
+	// An element without references has no slots to move.
+	if (state != State::Live && element.refs != 0u) m_marked.push_back(index);
 	if (const auto found = m_index.find(element.key);
 	    found != m_index.end() && found->second == index) {
 		m_index.erase(found);
 	}
 }
 
-// Calls fn with each selected element of an image in m_changes, sorted by serial; true if any.
+// Calls fn with each selected element of an image in m_changes, in index order; true if any.
+// m_serials finds them, so the cost follows the changes, not the element count.
 template <typename Fn>
 bool ImageHeap::ForEachChanged(Fn&& fn) {
-	bool found = false;
-	for (uint32_t index = 1; !m_changes.empty() && index < m_elements.size(); ++index) {
+	if (m_changes.empty()) return false;
+	m_changed.clear();
+	m_serials.Collect(m_changes, m_changed, &Image::HeapChange::serial);
+	std::erase_if(m_changed, [&](uint32_t index) {
+		const auto& element = m_elements[index];
+		return element.refs == 0u || !element.image;
+	});
+	if (m_check_index) CheckChanged();
+	for (const auto index: m_changed) fn(index);
+	return !m_changed.empty();
+}
+
+// KYTY_HEAP_INDEX_CHECK: compares m_changed with a scan of every element, as ForEachChanged did
+// before the index; logs the first difference of each of the first 16 lookups that differ.
+void ImageHeap::CheckChanged() {
+	std::vector<uint32_t> scan;
+	for (uint32_t index = 1; index < m_elements.size(); ++index) {
 		const auto& element = m_elements[index];
 		if (element.refs != 0u && element.image &&
-		    std::ranges::binary_search(m_changes, element.serial, {}, &Image::HeapChange::serial)) {
-			fn(index);
-			found = true;
+		    std::ranges::any_of(m_changes, [&](const Image::HeapChange& change) {
+			    return change.serial == element.serial;
+		    })) {
+			scan.push_back(index);
 		}
 	}
-	return found;
+	if (scan == m_changed || ++m_index_errors > 16u) return;
+	size_t first = 0;
+	while (first < scan.size() && first < m_changed.size() && scan[first] == m_changed[first]) {
+		++first;
+	}
+	const auto describe = [&](const std::vector<uint32_t>& list) {
+		if (first >= list.size()) return std::string("none");
+		const auto& element = m_elements[list[first]];
+		return fmt::format("element {} (serial {}, refs {})", list[first], element.serial,
+		                   element.refs);
+	};
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Image heap: change index differs from the scan ({} changes, scan {} elements, index {}): "
+	    "at {} the scan has {}, the index has {}\n",
+	    m_changes.size(), scan.size(), m_changed.size(), first, describe(scan),
+	    describe(m_changed)));
+}
+
+// Gives an element its image; m_serials follows every element's serial.
+void ImageHeap::SetImage(uint32_t index, ImageId image, uint64_t serial) {
+	auto& element = m_elements[index];
+	if (element.image) m_serials.Remove(element.serial, index);
+	element.image  = image;
+	element.serial = serial;
+	if (image) m_serials.Add(serial, index);
 }
 
 // Moves the slots of every view off marked elements; pending draws keep reading those.
+// Visits only the slots of the elements marked since the last call, by their m_where lists.
 void ImageHeap::Repoint() {
+	const auto start = Common::StallReport::FastTime();
+	++m_cost.repoints;
+	if (m_full_repoint) {
+		RepointAll();
+		m_marked.clear();
+	} else {
+		m_marking.clear();
+		std::swap(m_marking, m_marked);
+		for (const auto index: m_marking) {
+			if (index >= m_where.size()) continue;
+			const auto state = m_elements[index].state;
+			if (state == State::Live) continue; // Allocate reused it.
+			const auto key  = m_elements[index].key; // Intern may grow m_elements.
+			const auto kind = m_elements[index].kind;
+			m_refs.clear();
+			std::swap(m_refs, m_where[index]);
+			m_cost.slots += m_refs.size();
+			for (const auto& ref: m_refs) {
+				if (!m_views.contains(ref.view) || ref.slot >= ref.view->slots.size() ||
+				    (ref.view->slots[ref.slot] & ElementMask) != index) {
+					continue;
+				}
+				auto& view = *ref.view;
+				if (state == State::Buried) {
+					view.memory.dead[ref.slot] = Hash(key.value);
+					Assign(view, ref.slot, 0u);
+				} else {
+					Assign(view, ref.slot, Intern(view, kind, key));
+				}
+			}
+		}
+		// Elements marked meanwhile lost their last reference here; they select no slot.
+		m_marked.clear();
+	}
+	if (m_check_repoint) CheckRepoint();
+	m_cost.repoint_ns += static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(Common::StallReport::FastTime() - start)
+	        .count());
+}
+
+// KYTY_HEAP_REPOINT_CHECK: logs slots that still select a marked element (first 16 calls).
+void ImageHeap::CheckRepoint() {
+	size_t missed = 0, first_slot = 0;
+	uint32_t first_index = 0;
+	for (const auto& memory: m_memories) {
+		for (const auto& view: memory->views) {
+			for (uint64_t probe = 0; probe < view->count; ++probe) {
+				const auto slot  = (view->first + probe * view->step) / 4u;
+				const auto index = view->slots[slot] & ElementMask;
+				if (m_elements[index].state == State::Live) continue;
+				if (missed++ == 0) {
+					first_slot  = slot;
+					first_index = index;
+				}
+			}
+		}
+	}
+	if (missed == 0 || ++m_repoint_errors > 16u) return;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Image heap: repoint missed {} slots; first slot {} selects element {} (state {}, refs {}, "
+	    "list {})\n",
+	    missed, first_slot, first_index, static_cast<int>(m_elements[first_index].state),
+	    m_elements[first_index].refs,
+	    first_index < m_where.size() ? m_where[first_index].size() : 0u));
+}
+
+// Every 5 s: where the image heap time goes.
+void ImageHeap::ReportHeapCost() {
+	const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                     std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	if (m_cost_start == 0) m_cost_start = now;
+	if (now - m_cost_start < 5'000'000'000) return;
+	const auto seconds = static_cast<double>(now - m_cost_start) / 1e9;
+	m_cost_start       = now;
+	const auto& c      = m_cost;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "HEAPCOST {:.1f} s: {} rebinds {:.0f} ms; {} repoints {:.0f} ms, {} slots visited; {} "
+	    "retries {:.0f} ms (dcc list {}, skipped {}, quick passes {}, errors {}, shared {}, clear {}, changed {}, held list {}); {} resolves {:.0f} ms; {} changed elements; "
+	    "{} elements, {} views; held {} passes {} retries {:.0f} ms; precise: dcc passes {}, kept {}, touched {}, held full passes {}, skipped {}, errors {}\n",
+	    seconds, c.rebinds, c.rebind_ns / 1e6, c.repoints, c.repoint_ns / 1e6, c.slots, c.retries,
+	    c.retry_ns / 1e6, m_dcc.size(), c.dcc_skips, c.dcc_quick, m_dcc_errors, c.dcc_shared, c.dcc_clear, c.dcc_changed, m_held.size(), c.resolves, c.resolve_ns / 1e6, c.changed,
+	    m_elements.size(), m_views.size(), c.held_passes, c.held_retries, c.held_ns / 1e6,
+	    c.dcc_passes, c.dcc_kept, c.dcc_touched, c.held_full, c.held_skips, m_precise_errors));
+	m_cost = {};
+}
+
+void ImageHeap::RepointAll() {
 	for (const auto& memory: m_memories) {
 		for (const auto& view: memory->views) {
 			for (uint64_t probe = 0; probe < view->count; ++probe) {
@@ -446,6 +642,7 @@ uint32_t ImageHeap::Allocate() {
 	}
 	if (m_free.empty()) {
 		if (m_elements.size() == IR::ImageHeapCapacity) {
+			WriteFullReport();
 			EXIT("image heaps exceed %u resident images\n", IR::ImageHeapCapacity);
 		}
 		m_elements.emplace_back();
@@ -453,7 +650,9 @@ uint32_t ImageHeap::Allocate() {
 	}
 	const auto index = m_free.back();
 	m_free.pop_back();
+	SetImage(index, {}, 0u);
 	m_elements[index] = {};
+	if (index < m_where.size()) m_where[index].clear();
 	return index;
 }
 
@@ -495,9 +694,63 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	}
 }
 
+// Settled elements whose ranges no change since their stamp touches stay settled.
+void ImageHeap::KeepDcc() {
+	const auto& resolves = m_context.GetResolveCache();
+	const auto  epoch    = resolves.Epoch();
+	if (!m_precise || epoch == m_dcc_epoch) return;
+	m_dcc_epoch = epoch;
+	const auto&      changes = resolves.Changes();
+	std::scoped_lock lock {m_context.GetTextureCache().m_lock};
+	const auto clean = [&](uint64_t since, const GuestRange& range) {
+		return range.size == 0 || !changes.Touches(since, range.address, range.size);
+	};
+	bool all = true;
+	for (auto& dcc: m_dcc) {
+		if (!dcc.settled || dcc.stamp.epoch == epoch) continue;
+		// An element that was not settled with the others is in m_dcc_open and stays there.
+		const bool open = dcc.stamp.epoch != m_dcc_stamp.epoch;
+		if (dcc.data.size != 0 && changes.Reaches(dcc.stamp.epoch) && clean(dcc.stamp.epoch, dcc.data) &&
+		    clean(dcc.stamp.epoch, dcc.metadata)) {
+			dcc.stamp.epoch = epoch;
+			++m_cost.dcc_kept;
+		} else {
+			dcc.settled = false;
+			all         = all && open;
+			++m_cost.dcc_touched;
+		}
+	}
+	if (all) {
+		m_dcc_stamp.epoch = epoch;
+	} else {
+		m_dcc_quick = false;
+	}
+}
+
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
+	Common::StallReport::CostScope cost(Common::StallReport::Cost::HeapRebind);
+	ReportHeapCost();
+	const auto rebind_start = Common::StallReport::FastTime();
+	const auto since        = [](std::chrono::steady_clock::time_point from) {
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                 Common::StallReport::FastTime() - from)
+		                                 .count());
+	};
+	struct RebindTimer {
+		HeapCost&                             cost;
+		std::chrono::steady_clock::time_point start;
+		~RebindTimer() {
+			++cost.rebinds;
+			cost.rebind_ns += static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(Common::StallReport::FastTime() - start)
+			        .count());
+		}
+	} rebind_timer {m_cost, rebind_start};
 	auto& textures = m_context.GetTextureCache();
+	// Earlier draws are recorded, so their writes to images with selected BC aliases publish now
+	// and the aliases' changes are taken below.
+	textures.PublishBcAliasWrites();
 	// A changed image refreshes; one that changed identity needs new elements.
 	TakeChanges();
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
@@ -512,17 +765,64 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 		return static_cast<bool>(id);
 	});
-	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
+	bool stale = ForEachChanged([&](uint32_t index) {
+		++m_cost.changed;
+		Mark(index, State::Stale);
+	});
 	const auto resolve = [&](const Element& element) {
 		const auto resource = IR::ImageHeapResource(m_profiles[element.key.profile], element.kind);
 		return executor.ResolveTexture(resource, element.key.value);
 	};
 	// A listed element whose descriptor resolves to another image is stale; true once it leaves
 	// the list. A held element whose texture is unmapped stays null.
-	const auto retry = [&](uint32_t index) {
+	uint64_t* retries = &m_cost.retries;
+	const auto retry = [&](uint32_t index, DccElement* dcc = nullptr) {
 		const auto& element = m_elements[index];
 		if (element.state != State::Live) return true;
+		++*retries;
+		bool fresh = false;
 		const auto binding = resolve(element);
+		if (dcc != nullptr) {
+			dcc->settled = m_dcc_memo && textures.m_clear_settled && binding.desc.stamp.epoch != 0u;
+			dcc->stamp   = binding.desc.stamp;
+			dcc->data    = binding.desc.info.data;
+			dcc->metadata = binding.desc.info.metadata.range;
+			const auto& range = binding.desc.info.metadata.range;
+			uint32_t    pages = 0;
+			for (auto address = Common::AlignDown(range.address, uint64_t {64u * 1024u});
+			     dcc->settled && range.size != 0 && address < range.address + range.size;
+			     address += 64u * 1024u) {
+				const auto* epoch = m_context.GetBufferCache().EpochAt(address);
+				if (pages == 0) dcc->first_page = address / (64u * 1024u);
+				if (pages == DccElement::MaxPages) {
+					dcc->settled = false;
+					break;
+				}
+				// The same pages as at the last resolve, read before it, or the next one settles.
+				const auto now = epoch->load(std::memory_order_acquire);
+				if (pages >= dcc->pages || dcc->epochs[pages] != epoch || dcc->seen[pages] != now) {
+					dcc->epochs[pages] = epoch;
+					dcc->seen[pages]   = now;
+					fresh              = true;
+				}
+				++pages;
+			}
+			if (pages != dcc->pages) fresh = true;
+			dcc->code_count = 0;
+			if (textures.m_clear_codes.size() > DccElement::MaxPages) dcc->settled = false;
+			if (dcc->settled) {
+				for (const auto& code: textures.m_clear_codes) {
+					dcc->code_addresses[dcc->code_count] = code.address;
+					dcc->codes[dcc->code_count++]        = code.code;
+				}
+			}
+			if (binding.desc.stamp.epoch == 0u) ++m_cost.dcc_shared;
+			else if (!textures.m_clear_settled) ++m_cost.dcc_clear;
+			else if (fresh) ++m_cost.dcc_changed;
+			dcc->pages = pages;
+			// A change between the resolve and the read above must not be lost.
+			if (fresh) dcc->settled = false;
+		}
 		if (binding.image_id == element.image &&
 		    (!element.image || textures.m_slot_images[element.image].serial == element.serial)) {
 			return !element.image && binding.desc.info.data.Empty();
@@ -532,30 +832,156 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		return true;
 	};
 	// Discovery applies the color metadata clears written since the last draw.
-	std::erase_if(m_dcc, retry);
+	{
+		const auto pass_start = Common::StallReport::FastTime();
+		const auto& resolves = m_context.GetResolveCache();
+		KeepDcc();
+		const auto  head     = g_epoch_journal.Head();
+		bool        quick    = m_dcc_quick && !m_dcc_check && textures.m_gc_tick == m_dcc_tick &&
+		             resolves.SameImages(m_dcc_stamp) && head - m_dcc_journal <= 4096u;
+		for (auto index = m_dcc_journal; quick && index < head; ++index) {
+			EpochJournal::Change change {};
+			if (!g_epoch_journal.Read(index, change)) {
+				quick = false;
+				break;
+			}
+			const auto page = std::ranges::lower_bound(m_dcc_pages, change.first);
+			quick           = page == m_dcc_pages.end() || *page >= change.first + change.count;
+		}
+		for (size_t i = 0; quick && i < m_dcc_codes.size(); ++i) {
+			uint8_t code = 0;
+			quick = LibKernel::Memory::TryReadBacking(m_dcc_codes[i].first, &code, 1) && code == m_dcc_codes[i].second;
+		}
+		m_dcc_journal = head;
+		if (quick) {
+			++m_cost.dcc_quick;
+			m_cost.dcc_skips += m_dcc.size() - m_dcc_open.size();
+			for (const auto position: m_dcc_open) {
+				auto& dcc = m_dcc[position];
+				// The next pass removes it or takes it as settled.
+				if (retry(dcc.index, &dcc) || dcc.settled) m_dcc_quick = false;
+			}
+		} else if (++m_cost.dcc_passes; true) std::erase_if(m_dcc, [&](DccElement& dcc) {
+			const auto& element = m_elements[dcc.index];
+			if (dcc.settled && element.state == State::Live && resolves.SameImages(dcc.stamp)) {
+				bool same = true;
+				for (uint32_t page = 0; page < dcc.pages && same; ++page) {
+					same = dcc.epochs[page]->load(std::memory_order_acquire) == dcc.seen[page];
+				}
+				for (uint32_t i = 0; i < dcc.code_count && same; ++i) {
+					uint8_t code = 0;
+					same = LibKernel::Memory::TryReadBacking(dcc.code_addresses[i], &code, 1) &&
+					       code == dcc.codes[i];
+				}
+				if (same) {
+					++m_cost.dcc_skips;
+					textures.m_slot_images[element.image].tick_accessed_last = textures.m_gc_tick;
+					if (!m_dcc_check) return false;
+					DccElement copy = dcc;
+					const bool left = retry(dcc.index, &copy);
+					// A CPU write meanwhile is not a difference.
+					for (uint32_t page = 0; page < dcc.pages && same; ++page) {
+						same = dcc.epochs[page]->load(std::memory_order_acquire) == dcc.seen[page];
+					}
+					if (same && (left || !copy.settled) && ++m_dcc_errors <= 16u) {
+						Log::WriteToConsoleAndLog(fmt::format(
+						    "Image heap: a skipped DCC element {} {} (pages {})\n", dcc.index,
+						    left ? "is stale" : "has clears to apply", dcc.pages));
+					}
+					return left;
+				}
+			}
+			return retry(dcc.index, &dcc);
+		});
+		if (!quick) {
+			// What the settled elements depend on.
+			m_dcc_open.clear();
+			m_dcc_pages.clear();
+			m_dcc_codes.clear();
+			m_dcc_quick = true;
+			m_dcc_tick  = textures.m_gc_tick;
+			bool first  = true;
+			for (uint32_t i = 0; i < m_dcc.size(); ++i) {
+				const auto& dcc = m_dcc[i];
+				if (!dcc.settled || m_elements[dcc.index].state != State::Live || !resolves.SameImages(dcc.stamp)) {
+					m_dcc_open.push_back(i);
+					continue;
+				}
+				if (first) m_dcc_stamp = dcc.stamp;
+				first = false;
+				for (uint32_t page = 0; page < dcc.pages; ++page) m_dcc_pages.push_back(dcc.first_page + page);
+				for (uint32_t c = 0; c < dcc.code_count; ++c) m_dcc_codes.emplace_back(dcc.code_addresses[c], dcc.codes[c]);
+			}
+			if (first || m_dcc_open.size() * 2u > m_dcc.size()) m_dcc_quick = false;
+			std::ranges::sort(m_dcc_pages);
+			m_dcc_pages.erase(std::unique(m_dcc_pages.begin(), m_dcc_pages.end()), m_dcc_pages.end());
+			std::ranges::sort(m_dcc_codes);
+			m_dcc_codes.erase(std::unique(m_dcc_codes.begin(), m_dcc_codes.end()), m_dcc_codes.end());
+			if (m_dcc_codes.size() > 256u) m_dcc_quick = false;
+		}
+		m_cost.retry_ns += since(pass_start);
+	}
 	// Held elements retry once an image is created, such as a render target of their extent.
-	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
-	    m_held_serial != serial) {
+	if (const auto& resolves = m_context.GetResolveCache(); m_precise && m_held_epoch != resolves.Epoch()) {
+		const auto& changes    = resolves.Changes();
+		const auto  pass_start = Common::StallReport::FastTime();
+		const bool  full       = m_held_tick != textures.m_gc_tick;
+		retries                = &m_cost.held_retries;
+		m_held_tick            = textures.m_gc_tick;
+		m_held_serial          = Image::serials.load(std::memory_order_relaxed);
+		++m_cost.held_passes;
+		if (full) ++m_cost.held_full;
+		// A change by a retry below is for the next pass.
+		const auto epoch = resolves.Epoch();
+		std::erase_if(m_held, [&](HeldElement& held) {
+			const bool skip = !full && changes.Reaches(held.epoch) && m_elements[held.index].state == State::Live &&
+			                  !changes.Touches(held.epoch, held.data.address, held.data.size);
+			if (skip) {
+				++m_cost.held_skips;
+				if (!m_precise_check) return false;
+			}
+			const auto start = resolves.Epoch();
+			const bool left  = retry(held.index);
+			if (skip && left && ++m_precise_errors <= 16u) {
+				Log::WriteToConsoleAndLog(fmt::format("Image heap: a skipped held element {} (0x{:x}, size 0x{:x}) has a new image\n",
+				                                      held.index, held.data.address, held.data.size));
+			}
+			if (!left) held.epoch = start;
+			return left;
+		});
+		m_held_epoch = epoch;
+		m_cost.held_ns += since(pass_start);
+	} else if (const auto serial = Image::serials.load(std::memory_order_relaxed);
+	    !m_precise && m_held_serial != serial) {
 		m_held_serial = serial;
-		std::erase_if(m_held, retry);
+		const auto pass_start = Common::StallReport::FastTime();
+		retries               = &m_cost.held_retries;
+		++m_cost.held_passes;
+		std::erase_if(m_held, [&](const HeldElement& held) { return retry(held.index); });
+		m_cost.held_ns += since(pass_start);
 	}
 	if (stale) Repoint();
 	for (const auto index: m_pending) {
 		if (m_elements[index].refs == 0u) continue;
-		auto binding = resolve(m_elements[index]);
+		++m_cost.resolves;
+		const auto resolve_start = Common::StallReport::FastTime();
+		const auto resolve_epoch = m_context.GetResolveCache().Epoch();
+		auto       binding       = resolve(m_elements[index]);
+		m_cost.resolve_ns += since(resolve_start);
 		if (binding.image_id) {
-			auto& image   = textures.GetImage(binding.image_id);
-			auto& element = m_elements[index];
+			auto& image = textures.GetImage(binding.image_id);
 			// Pinned before the refresh, so a CPU write after it reports a change.
 			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
-			element.image      = binding.image_id;
-			element.serial     = image.serial;
+			SetImage(index, binding.image_id, image.serial);
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
-			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
+			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+				m_dcc.push_back({.index = index});
+				m_dcc_quick = false;
+			}
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {
-			m_held.push_back(index);
+			m_held.push_back({index, binding.desc.info.data, resolve_epoch});
 		}
 		m_writes.push_back({index, {nullptr, binding.image_view, binding.layout}});
 	}
@@ -581,6 +1007,7 @@ void ImageHeap::WriteDescriptors() {
 void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
                        vk::PipelineLayout layout) {
 	KYTY_PROFILER_FUNCTION();
+	Common::StallReport::CostScope cost(Common::StallReport::Cost::HeapCommit);
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;
 		const auto slots  = std::span(view->slots).subspan(view->dirty_begin,
@@ -593,6 +1020,10 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	}
 	m_active.clear();
 	Retire();
+	Common::StallReport::NoteImageHeap(IR::ImageHeapCapacity,
+	                                   static_cast<uint32_t>(m_elements.size()),
+	                                   static_cast<uint32_t>(m_free.size()),
+	                                   static_cast<uint32_t>(m_retired.size()));
 	// Images that left the read layout since discovery, such as by its own uploads, return to it
 	// now, freed ones too; the next discovery still takes their changes.
 	{
@@ -665,6 +1096,44 @@ void ImageHeap::RunGarbageCollector() {
 		return true;
 	});
 	m_suspend_draw = m_draw;
+	Common::StallReport::NoteImageHeapTables(static_cast<uint32_t>(m_memories.size()));
+}
+
+// Before the stop at the capacity (debug aid, issue #32): what the elements are,
+// so the log tells resident growth from a leak.
+void ImageHeap::WriteFullReport() {
+	size_t live = 0, stale = 0, buried = 0, unreferenced = 0, imaged = 0;
+	for (size_t index = 1; index < m_elements.size(); ++index) {
+		const auto& element = m_elements[index];
+		live += element.state == State::Live ? 1u : 0u;
+		stale += element.state == State::Stale ? 1u : 0u;
+		buried += element.state == State::Buried ? 1u : 0u;
+		unreferenced += element.refs == 0u ? 1u : 0u;
+		imaged += element.image ? 1u : 0u;
+	}
+	// Only this thread changes m_memories; a caller here can hold m_mutex, so it is not taken.
+	size_t views = 0, slots = 0, selecting = 0;
+	for (const auto& memory: m_memories) {
+		for (const auto& view: memory->views) {
+			++views;
+			for (uint64_t probe = 0; probe < view->count; ++probe) {
+				++slots;
+				const auto slot = (view->first + probe * view->step) / 4u;
+				selecting += (view->slots[slot] & ElementMask) != 0u ? 1u : 0u;
+			}
+		}
+	}
+	auto&          scheduler = m_context.GetCommandScheduler();
+	const uint64_t oldest    = m_retired.empty() ? 0u : m_retired.front().first;
+	Common::StallReport::WriteReportLine(fmt::format(
+	    "HEAP FULL: {} of {} slots made; live {}, stale {}, buried {}; selected by no slot {}; "
+	    "with an image {}; free {}, retired {} (oldest tick {}, current tick {}, GPU done tick {}), "
+	    "released {}, pending {}, index {}; tables {}, views {}, table slots {}, of them {} select "
+	    "an element; profiles {}\n",
+	    m_elements.size() - 1u, IR::ImageHeapCapacity, live, stale, buried, unreferenced, imaged,
+	    m_free.size(), m_retired.size(), oldest, scheduler.CurrentTick(),
+	    scheduler.GetMasterSemaphore().KnownGpuTick(), m_released.size(), m_pending.size(),
+	    m_index.size(), m_memories.size(), views, slots, selecting, m_profiles.size()));
 }
 
 void ImageHeap::Drop(Memory& memory) {
@@ -672,6 +1141,7 @@ void ImageHeap::Drop(Memory& memory) {
 	Unwatch(memory);
 	for (auto& view: memory.views) {
 		std::erase(m_active, view.get());
+		m_views.erase(view.get());
 		for (uint64_t probe = 0; probe < view->count; ++probe) {
 			Release(view->slots[(view->first + probe * view->step) / 4u]);
 		}

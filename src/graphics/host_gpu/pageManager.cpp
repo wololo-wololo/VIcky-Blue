@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/accessBitmap.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
 
@@ -152,6 +153,14 @@ struct PageManager::Impl {
 		}
 #endif
 		regions = std::make_unique<std::atomic<Region*>[]>(REGION_COUNT);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		static_assert(ACCESS_BITMAP_DWORDS * 32u == ADDRESS_SIZE / PAGE_SIZE);
+		if (g_access_bitmap == nullptr) {
+			// Pages that nobody touches take no memory.
+			g_access_bitmap = static_cast<std::atomic<uint32_t>*>(VirtualAlloc(
+			    nullptr, ACCESS_BITMAP_DWORDS * 4u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+		}
+#endif
 	}
 
 	~Impl() {
@@ -232,6 +241,17 @@ struct PageManager::Impl {
 			}
 
 			const bool watcher_edge = (track && new_count == 1) || (!track && new_count == 0);
+			if constexpr (is_read) {
+				if (watcher_edge && g_access_bitmap != nullptr) {
+					auto&      dword = g_access_bitmap[address / PAGE_SIZE / 32u];
+					const auto bit   = 1u << (address / PAGE_SIZE % 32u);
+					if constexpr (track) {
+						dword.fetch_or(bit, std::memory_order_release);
+					} else {
+						dword.fetch_and(~bit, std::memory_order_release);
+					}
+				}
+			}
 			if (watcher_edge && old_perms != new_perms) {
 				if (range_bytes == 0) {
 					range_begin           = page_index;
