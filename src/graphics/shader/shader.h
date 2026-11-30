@@ -178,6 +178,11 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	uint64_t           indirect_args_address       = 0;
 	bool               group_id[3]                = {false, false, false};
 	bool               dispatch_thread_dimensions = false;
+	// The GPU writes the dispatch thread counts into the shader data (indirect dispatch with
+	// thread dimensions), so the shader data stays out of push constants. Not part of the program
+	// key: the program's modules differ only in where their shader data lives. Cleared when the
+	// program needs the counts on the host.
+	bool               gpu_thread_counts          = false;
 	bool               lds_storage                = false;
 	int                thread_ids_num             = 0;
 	int                workgroup_register         = 0;

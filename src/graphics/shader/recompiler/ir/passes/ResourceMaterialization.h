@@ -84,6 +84,10 @@ ResourcePlan ExtractResourcePlan(const Program& program);
 std::vector<uint8_t> SaveResourcePlan(const ResourcePlan& plan);
 bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 
+// True when a descriptor table's count comes from the dispatch's workgroup counts, so the
+// resources cannot be specialized without knowing them on the host.
+bool UsesWorkgroupCounts(const ResourcePlan& program);
+
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);

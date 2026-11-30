@@ -384,6 +384,19 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	if (DebugSkipShader(params.hash)) return nullptr;
 	auto entry = m_program_cache.find(m_lookup_key);
+	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		// The GPU fills in the thread counts only for a known program that sizes nothing by its
+		// workgroup counts (a program with calls may change its plan below). The caller reads the
+		// counts on the host for the others.
+		if (input_info.gpu_thread_counts &&
+		    (entry == m_program_cache.end() || input_info.lds_storage ||
+		     (!entry->second.skip_dispatch &&
+		      (entry->second.call_source ||
+		       ShaderRecompiler::IR::UsesWorkgroupCounts(entry->second.resource_plan))))) {
+			input_info.gpu_thread_counts = false;
+			return nullptr;
+		}
+	}
 	const auto bind = [&](const ShaderModule& module) {
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
@@ -934,6 +947,9 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
+	if (input_info.gpu_thread_counts) {
+		push_data.end = push_data.begin;
+	}
 	const auto* module = GetProgram(params, input_info, push_data);
 	// HW_ID2 reads are translated with the graphics compute queue's values.
 	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&

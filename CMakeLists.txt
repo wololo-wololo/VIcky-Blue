@@ -378,6 +378,7 @@ add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
+add_gpu_blit_shader(gpu_dispatch_thread_counts gpu_dispatch_thread_counts.comp)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
 
 list(APPEND kyty_emulator_src
@@ -552,6 +553,10 @@ target_include_directories(slot_vector_tests PRIVATE ${inc_headers})
 add_executable(fetch_order_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FetchOrderTests.cpp")
 target_link_libraries(fetch_order_tests common kyty_test_gtest)
 target_include_directories(fetch_order_tests PRIVATE ${inc_headers})
+
+add_executable(dispatch_thread_counts_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DispatchThreadCountsTests.cpp")
+target_link_libraries(dispatch_thread_counts_tests common kyty_test_gtest Vulkan::Headers)
+target_include_directories(dispatch_thread_counts_tests PRIVATE ${inc_headers})
 
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
@@ -859,6 +864,7 @@ if(BUILD_TESTING)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME fetch_order COMMAND $<TARGET_FILE:fetch_order_tests>)
+	add_test(NAME dispatch_thread_counts COMMAND $<TARGET_FILE:dispatch_thread_counts_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
@@ -982,6 +988,7 @@ if(BUILD_TESTING)
 		memory_tracker_tests
 		page_manager_tests
 		fetch_order_tests
+		dispatch_thread_counts_tests
 		build_flags_tests
 		archive_file_tests
 		trophy_system_tests

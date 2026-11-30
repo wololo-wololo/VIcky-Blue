@@ -1,0 +1,43 @@
+#version 450
+
+// Converts the thread counts of an indirect dispatch with DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS
+// into the workgroup counts vkCmdDispatchIndirect reads, and stores the thread counts where the
+// dispatched shader reads its extent. Runs as one invocation on the GPU, so the command processor
+// never reads the arguments on the host.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Arguments {
+    uint arguments[];
+};
+
+layout(std430, binding = 1) writeonly buffer Groups {
+    uint groups[];
+};
+
+layout(std430, binding = 2) writeonly buffer Extent {
+    uint extent[];
+};
+
+layout(push_constant) uniform Parameters {
+    uint group_size_x;
+    uint group_size_y;
+    uint group_size_z;
+    uint arguments_index;
+    uint groups_index;
+    uint extent_index; // 0xffffffff: the shader reads no extent.
+} parameters;
+
+void main() {
+    const uint group_size[3] = uint[3](max(parameters.group_size_x, 1u),
+                                       max(parameters.group_size_y, 1u),
+                                       max(parameters.group_size_z, 1u));
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        const uint threads = arguments[parameters.arguments_index + axis];
+        const uint size    = group_size[axis];
+        groups[parameters.groups_index + axis] = threads / size + uint(threads % size != 0u);
+        if (parameters.extent_index != 0xffffffffu) {
+            extent[parameters.extent_index + axis] = threads;
+        }
+    }
+}

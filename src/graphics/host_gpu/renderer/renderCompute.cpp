@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/dispatchThreadCounts.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -31,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -506,27 +508,57 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	TraceDispatch(m_context, traced_hash, thread_group_x, thread_group_y, thread_group_z);
 }
 
-void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+// Debug aid: KYTY_GPU_THREAD_COUNTS=0 reads the thread counts of indirect dispatches with thread
+// dimensions on the host again, which waits for the GPU on every such dispatch.
+static bool GpuThreadCountsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GPU_THREAD_COUNTS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute) {
-	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
-	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
+	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
+	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
+	const bool         thread_counts =
+	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+	// Ordered append splits the dispatch into its groups on the host.
+	if (thread_counts &&
+	    (!GpuThreadCountsEnabled() || (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0)) {
+		return false;
+	}
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
-	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
-	    (args.x == 0 || args.y == 0 || args.z == 0)) {
-		return;
+	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
+		if (args.x == 0 || args.y == 0 || args.z == 0) {
+			return true;
+		}
+		// Counts the host can read without waiting take the direct path with all its
+		// specializations.
+		if (thread_counts) {
+			return false;
+		}
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
-		return;
+		return true;
 	}
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
-	input_info.indirect_args_address = args_addr;
+	if (thread_counts) {
+		input_info.dispatch_thread_dimensions = true;
+		input_info.gpu_thread_counts          = true;
+	} else {
+		input_info.indirect_args_address = args_addr;
+	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) {
+		return !thread_counts || input_info.gpu_thread_counts;
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -539,7 +571,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		m_context.PrepareBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
-	BindSharedMemory(m_context, input_info, bindings, args_addr);
+	// Thread counts reach this point only for shaders without LDS in a buffer (GetProgram).
+	BindSharedMemory(m_context, input_info, bindings, thread_counts ? 0 : args_addr);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
@@ -549,19 +582,49 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
 	RebindBuffers(bindings);
+	const auto vk_buffer = buffer.Handle();
+	vk::Buffer indirect_buffer = args_buffer->Handle();
+	uint64_t   indirect_offset = args_offset;
+	if (thread_counts) {
+		// The shader reads its thread extent from shader data the GPU completes; the
+		// pipeline cache kept that data out of push constants for this dispatch.
+		const auto extent_dword = program.bindings.dispatch_thread_dword;
+		EXIT_IF(program.bindings.UsesPushData() ||
+		        (extent_dword != ShaderRecompiler::IR::PushData::NoStart &&
+		         bindings.shader_data_buffer.buffer == nullptr));
+		vk::DescriptorBufferInfo extent {};
+		if (extent_dword != ShaderRecompiler::IR::PushData::NoStart) {
+			extent = {bindings.shader_data_buffer.buffer,
+			          bindings.shader_data_buffer.offset + uint64_t {extent_dword} * 4u, 12};
+		}
+		auto& stream        = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+		const uint32_t zeros[4] = {};
+		const auto groups_offset = stream.Copy(zeros, sizeof(zeros), 256);
+		// The group size DispatchDirect divides the thread counts by.
+		const uint32_t group_size[3] = {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
+		                                cs_regs.cs_regs.num_thread_z};
+		if (!m_dispatch_thread_counts) {
+			m_dispatch_thread_counts =
+			    std::make_unique<DispatchThreadCounts>(m_context.GetGraphics());
+		}
+		m_dispatch_thread_counts->Record(vk_buffer, {args_buffer->Handle(), args_offset, 12},
+		                                 {stream.Handle(), groups_offset, 12}, extent, group_size);
+		indirect_buffer = stream.Handle();
+		indirect_offset = groups_offset;
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer = buffer.Handle();
 	if (HasStorageWrites(input_info, bindings)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	vk_buffer.dispatchIndirect(indirect_buffer, indirect_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	const auto traced_hash = program.shader_hash;
 	ResetBindings();
 	TraceDispatch(m_context, traced_hash, ~0u, ~0u, ~0u);
+	return true;
 }
 
 } // namespace Libs::Graphics
