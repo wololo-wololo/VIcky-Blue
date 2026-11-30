@@ -10,6 +10,7 @@
 
 #include <array>
 #include <bitset>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -56,6 +57,10 @@ struct ShaderSource {
 		Decoder::Program decoded;
 		std::vector<Function> functions;
 		std::vector<uint32_t> observed_function;
+		uint64_t fingerprint = 0;
+		// Inactive variants own their translation state; the pipeline owns the active one.
+		std::optional<IR::ResourcePlan> resource_plan;
+		IR::ResourceSpecialization specialization;
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
@@ -63,7 +68,10 @@ struct ShaderSource {
 	std::vector<Call> calls;
 	uint32_t unsupported_call_pc = UINT32_MAX;
 	uint32_t wave_size = 64;
-	std::optional<Linked> linked;
+	// Sixteen keeps small recurring callee sets hot without retaining every guest rewrite.
+	static constexpr size_t MaxLinkedVariants = 16;
+	std::vector<std::unique_ptr<Linked>> linked_variants;
+	Linked* linked = nullptr;
 	uint64_t revision = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
 };

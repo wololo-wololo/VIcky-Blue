@@ -19,6 +19,7 @@
 #include <span>
 #include <utility>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics::ShaderRecompiler {
 
@@ -162,30 +163,46 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		site.address = address;
 	}
 	const auto query_reads = reads.size();
-	if (source.linked) {
-		auto& linked = *source.linked;
-		bool unchanged = true;
+	ShaderSource::Linked* observed_source = nullptr;
+	uint64_t observed_fingerprint = 0;
+	const auto matches = [&](ShaderSource::Linked& linked) {
+		const auto expected = std::span(linked.code).subspan(source.code.size());
+		// Equal function lengths need only one memory read across all candidate hashes.
+		if (observed_source != nullptr && std::ranges::equal(observed_source->functions, linked.functions,
+		        {}, &ShaderSource::Linked::Function::size, &ShaderSource::Linked::Function::size)) {
+			return observed_fingerprint == linked.fingerprint &&
+			       std::ranges::equal(expected, observed_source->observed_function);
+		}
+		observed_source = nullptr;
+		reads.resize(query_reads);
+		linked.observed_function.resize(expected.size());
 		for (size_t i = 0; i < source.calls.size(); ++i) {
 			const auto& function = linked.functions[i];
-			const auto expected = std::span(linked.code).subspan(function.offset, function.size);
+			const auto observed = std::span(linked.observed_function).subspan(
+			    function.offset - source.code.size(), function.size);
 			const auto preceding = std::span(source.calls).first(i);
 			const auto previous = std::ranges::find(preceding, source.calls[i].address, &ShaderSource::Call::address);
 			if (previous != preceding.end()) {
-				const auto& observed = linked.functions[previous - preceding.begin()];
-				if (std::ranges::equal(expected, std::span(linked.code).subspan(observed.offset, observed.size))) continue;
-				unchanged = false;
-				break;
-			}
-			linked.observed_function.resize(function.size);
-			if (!read_code(source.calls[i].address, linked.observed_function) ||
-			    !std::ranges::equal(expected, linked.observed_function)) {
-				unchanged = false;
-				break;
+				const auto& first = linked.functions[previous - preceding.begin()];
+				if (first.size != function.size) return false;
+				std::copy_n(linked.observed_function.begin() + first.offset - source.code.size(),
+				            first.size, observed.begin());
+			} else if (!read_code(source.calls[i].address, observed)) {
+				return false;
 			}
 		}
-		if (unchanged) return linked.decoded;
-		reads.resize(query_reads);
+		observed_source = &linked;
+		observed_fingerprint = XXH3_64bits(linked.observed_function.data(), expected.size_bytes());
+		return observed_fingerprint == linked.fingerprint && std::ranges::equal(expected, linked.observed_function);
+	};
+	if (source.linked && matches(*source.linked)) return source.linked->decoded;
+	for (auto& variant: source.linked_variants) {
+		if (variant.get() == source.linked || !matches(*variant)) continue;
+		source.linked = variant.get();
+		++source.revision;
+		return source.linked->decoded;
 	}
+	reads.resize(query_reads);
 	ShaderSource::Linked linked {.code = source.code, .decoded = source.decoded};
 	const auto& last = source.decoded.instructions.back();
 	EXIT_NOT_IMPLEMENTED(last.opcode != Decoder::Opcode::S_ENDPGM);
@@ -258,10 +275,14 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			reads.emplace_back(source.calls[i].address, linked.functions[i].size * sizeof(uint32_t));
 	}
 	linked.decoded.code = linked.code;
-	linked.observed_function.resize(std::ranges::max_element(linked.functions, {},
-	    &ShaderSource::Linked::Function::size)->size);
+	const auto function_code = std::span(linked.code).subspan(source.code.size());
+	linked.fingerprint = XXH3_64bits(function_code.data(), function_code.size_bytes());
+	linked.observed_function.resize(function_code.size());
 
-	source.linked = std::move(linked);
+	if (source.linked_variants.size() == ShaderSource::MaxLinkedVariants)
+		source.linked_variants.erase(source.linked_variants.begin());
+	source.linked = source.linked_variants.emplace_back(
+	    std::make_unique<ShaderSource::Linked>(std::move(linked))).get();
 	++source.revision;
 	return source.linked->decoded;
 }

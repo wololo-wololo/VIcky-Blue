@@ -29,6 +29,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
@@ -44,6 +45,11 @@ namespace Libs::Graphics {
 namespace {
 
 constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
+
+bool ShaderTraceEnabled() {
+	static const bool enabled = std::getenv("KYTY_SHADER_TRACE") != nullptr;
+	return enabled;
+}
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
@@ -230,9 +236,20 @@ std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
 
 bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime) {
 	const auto revision = call_source->revision;
+	call_source->linked->resource_plan.emplace(std::move(resource_plan));
+	// Layout history is indexed by this variant's resource roots.
+	call_source->linked->specialization = std::move(specialization);
 	ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
+	auto& linked = *call_source->linked;
+	const bool needs_translation = !linked.resource_plan;
+	resource_plan = needs_translation ? ShaderRecompiler::IR::ResourcePlan{}
+	                                  : std::move(*linked.resource_plan);
+	linked.resource_plan.reset();
+	specialization = std::move(linked.specialization);
+	// Descriptors and read dependencies belong to this refresh, even for relocated code.
+	if (revision != call_source->revision) resources = {};
 	resource_plan.source_reads = call_source->reads;
-	return revision != call_source->revision;
+	return needs_translation;
 }
 
 template <bool HasCalls>
@@ -393,6 +410,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.back_code       = params.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+	const bool trace = ShaderTraceEnabled();
+	const auto start = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	if (trace && entry != m_program_cache.end()) {
+		std::fprintf(stderr, "shader trace: retranslate 0x%016" PRIx64 " stage=%u reason=%s",
+		             params.hash, static_cast<unsigned>(options.stage),
+		             source_changed ? "callee-changed" : "module-miss");
+		if (source_changed)
+			std::fprintf(stderr, " callee=0x%016" PRIx64, entry->second.call_source->linked->fingerprint);
+		std::fputc('\n', stderr);
+	}
 	ShaderRecompiler::ShaderSource source;
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
@@ -438,6 +465,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		entry = m_program_cache.emplace(m_lookup_key, Program {
 		    .call_source   = std::move(retained),
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
+		    .translations  = 1,
 		}).first;
 		auto& program = entry->second;
 		if (!ShaderRecompiler::IR::MaterializeResources(
@@ -451,16 +479,27 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			program.skip_dispatch = true;
 			return nullptr;
 		}
-	} else if (source_changed) {
+	} else {
+		++entry->second.translations;
+	}
+	if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		bool specialized = true;
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data, specialized)) {
+			if (trace)
+				std::fprintf(stderr, "shader trace: reused 0x%016" PRIx64 " module after retranslate in %lld ms\n",
+				             params.hash, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+				                 std::chrono::steady_clock::now() - start).count()));
 			return bind(*module);
 		}
 		if (!specialized) return SkipRespecialization(entry->second, params.hash, options.stage);
 	}
-	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
-	                          push_data));
+	const auto& module = CompileModule(entry->second, entry->first, options, std::move(translated), push_data);
+	if (trace)
+		std::fprintf(stderr, "shader trace: compiled 0x%016" PRIx64 " in %lld ms\n", params.hash,
+		             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+		                 std::chrono::steady_clock::now() - start).count()));
+	return bind(module);
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,

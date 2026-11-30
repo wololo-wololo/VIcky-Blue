@@ -7563,6 +7563,81 @@ void TestMemoryFedScalarLeafCall() {
   }
 }
 
+void TestScalarLeafCallVariantCache() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0050000ull;
+  struct Memory {
+    std::array<uint32_t, 3> words;
+    size_t readable_words = 3;
+  } memory{{EncodeSMovB32(20, 255), 41u, EncodeSop1(0x21, 125, 14)}};
+  const auto read = +[](void* data, uint64_t address, std::span<uint32_t> out) {
+    const auto& memory = *static_cast<Memory*>(data);
+    const auto offset = address - base;
+    const auto size = memory.readable_words * sizeof(uint32_t);
+    if (address < base || offset > size || out.size_bytes() > size - offset) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(memory.words.data()) + offset, out.size_bytes());
+    return true;
+  };
+  std::array<uint32_t, 64> user_data{};
+  user_data[14] = static_cast<uint32_t>(base);
+  user_data[15] = static_cast<uint32_t>(base >> 32u);
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  const IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory, .read_specialization_memory = read};
+  const uint32_t caller[] = {EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  auto source = PrepareShaderSource(caller, options);
+  std::array<ShaderSource::Linked*, 2> variants{};
+  for (size_t phase = 0; phase < 4; ++phase) {
+    const auto index = phase % 2;
+    memory.words[1] = index == 0 ? 41u : 73u;
+    const auto& decoded = RefreshShaderSource(source, runtime);
+    if (phase < 2) variants[index] = source.linked;
+    Check(source.linked == variants[index] && decoded.code[std::size(caller) + 1] == memory.words[1] &&
+              source.linked_variants.size() == std::min(phase + 1, size_t{2}),
+          "A/B/A/B did not retain the matching linked code and decode");
+    Check(source.reads == std::vector<std::pair<uint64_t, uint64_t>>{{base, 12}},
+          "variant hit lost the current callee read");
+  }
+  // Force a hash hit on different words; only the full comparison may select a variant.
+  const auto second_hash = variants[1]->fingerprint;
+  variants[1]->fingerprint = variants[0]->fingerprint;
+  memory.words[1] = 41u;
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.linked == variants[0], "callee fingerprint collision selected different code");
+  variants[1]->fingerprint = second_hash;
+
+  memory.words = {EncodeSMovB32(20, 129), EncodeSop1(0x21, 125, 14), 0u};
+  memory.readable_words = 2;
+  (void)RefreshShaderSource(source, runtime);
+  const auto* shorter = source.linked;
+  memory.words = {EncodeSMovB32(20, 255), 41u, EncodeSop1(0x21, 125, 14)};
+  memory.readable_words = 3;
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.linked == variants[0], "longer cached leaf was decoded again");
+  memory.words = {EncodeSMovB32(20, 129), EncodeSop1(0x21, 125, 14), 0u};
+  memory.readable_words = 2;
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.linked == shorter && source.reads.back().second == 8,
+        "shorter cached leaf failed after the old bulk read crossed readable memory");
+
+  memory.words = {EncodeSMovB32(20, 255), 0u, EncodeSop1(0x21, 125, 14)};
+  memory.readable_words = 3;
+  for (uint32_t value = 100; value < 100 + ShaderSource::MaxLinkedVariants; ++value) {
+    memory.words[1] = value;
+    (void)RefreshShaderSource(source, runtime);
+    Check(source.linked_variants.size() <= ShaderSource::MaxLinkedVariants,
+          "callee variants exceeded their memory bound");
+  }
+  Check(source.linked_variants.front()->code[std::size(caller) + 1] == 100u,
+        "callee variants did not evict the oldest entry");
+  memory.words[1] = 41u;
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.linked == source.linked_variants.back().get() &&
+            source.linked->code[std::size(caller) + 1] == 41u &&
+            source.linked_variants.front()->code[std::size(caller) + 1] == 101u,
+        "evicted callee was not rebuilt or evicted the wrong variant");
+}
+
 void TestNewShaderRecompilerSetpcBranch() {
   const uint32_t shader[] = {
       EncodeSop1(0x1f, 4, 0),      // s_getpc_b64 s[4:5]
@@ -13687,6 +13762,7 @@ int main() {
   TestNewShaderRecompilerSetpcLongBranch();
   TestGraphicsComputeGetreg();
   TestMemoryFedScalarLeafCall();
+  TestScalarLeafCallVariantCache();
   TestFusedShaderHandoffPreservesRegisters();
   TestMeshExportStorage();
   TestMergedShaderUserDataSnapshot();

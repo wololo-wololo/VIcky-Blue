@@ -218,11 +218,14 @@ private:
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
+		// Observed by cache tests, including translations that reuse a module.
+		uint64_t                                     translations = 0;
 		bool                                         skip_dispatch = false;
 		// Set once a dispatch was skipped because the program no longer specialized.
 		bool                                         respecialization_reported = false;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		// True only when the selected callee variant needs a resource plan translated.
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		// Returns the module matching the current resources, or null. `specialized` is false
 		// when the resources no longer specialize at all (the guest rewrote a descriptor table).

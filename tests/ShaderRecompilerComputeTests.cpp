@@ -737,6 +737,16 @@ struct PipelineCacheTestAccess {
 
   static auto Compiled(const PipelineCache &cache) { return cache.m_compiled; }
 
+  static uint64_t Translations(const PipelineCache& cache) {
+    uint64_t count = 0;
+    for (const auto& [key, program]: cache.m_program_cache) count += program.translations;
+    return count;
+  }
+
+  static const void* CurrentResourcePlan(const PipelineCache& cache) {
+    return cache.m_program_cache.at(cache.m_lookup_key).resource_plan.srt_code.get();
+  }
+
   template <typename InputInfo>
   static const ShaderModule *GetProgram(PipelineCache &cache, const ShaderParams &params,
                                         InputInfo &input,
@@ -13283,9 +13293,14 @@ public:
       for (u32 i = 0; i < 4; ++i)
         shaders.SetCsUserSgpr(i, out.fields[i]);
       uint64_t original_id = 0;
+      uint64_t second_id = 0;
+      const auto translations = PipelineCacheTestAccess::Translations(context.GetPipelineCache());
+      std::vector<u32> translated_values;
+      std::vector<const void*> resource_plans;
       struct Case { uint64_t address; u32 value; bool update; u32 field = 0; };
       for (const auto test : {Case{first, 41, false}, Case{first, 41, false},
                               Case{second, 41, false}, Case{second, 73, true},
+                              Case{second, 41, true}, Case{second, 73, true},
                               Case{first, 41, false}, Case{first, 6, false, 0x1818},
                               Case{first, 0, false, 0x0a18}}) {
         Require(name, "refresh function pointer", context.InvalidateMemory(table + 0x20, 8),
@@ -13308,6 +13323,23 @@ public:
         ShaderComputeInputInfo input{};
         const auto program = context.GetPipelineCache().GetComputeProgram(
             shaders.GetCs(), input);
+        const auto* resource_plan = PipelineCacheTestAccess::CurrentResourcePlan(context.GetPipelineCache());
+        if (std::ranges::find(translated_values, test.value) == translated_values.end()) {
+          translated_values.push_back(test.value);
+          resource_plans.push_back(resource_plan);
+        }
+        const auto variant = std::ranges::find(translated_values, test.value) - translated_values.begin();
+        Require(name, "callee variant resource plan", resource_plan != nullptr && resource_plan == resource_plans[variant],
+                "callee variant restored the wrong resource plan");
+        Require(name, "callee variant translation count",
+                PipelineCacheTestAccess::Translations(context.GetPipelineCache()) ==
+                    translations + translated_values.size(),
+                "A/B/A/B callee rewrites translated an already cached variant");
+        if (test.value == 73) {
+          if (second_id == 0) second_id = program->id;
+          Require(name, "second variant module identity", program->id == second_id,
+                  "restored second variant changed its module id");
+        }
         if (original_id == 0) original_id = program->id;
         Require(name, "exact function identity",
                 (program->id == original_id) == (test.value == 41),
@@ -13384,6 +13416,7 @@ public:
           user_data[12] = static_cast<u32>(second | 3u);
           user_data[13] = static_cast<u32>(second >> 32u);
           uint64_t original_vector_id = 0;
+          const auto vector_translations = PipelineCacheTestAccess::Translations(context.GetPipelineCache());
           for (u32 phase = 0; phase < (call_count == 1 ? 2u : 4u); ++phase) {
             const u32 active_lanes = phase == 0 ? 0 : 16;
             if (phase >= 2) {
@@ -13400,6 +13433,10 @@ public:
             ShaderComputeInputInfo input{};
             const auto program = context.GetPipelineCache().GetComputeProgram(
                 shaders.GetCs(), input);
+            Require(name, "ordered callee variant translation count",
+                    PipelineCacheTestAccess::Translations(context.GetPipelineCache()) ==
+                        vector_translations + (phase < 2 ? 1u : 2u),
+                    "restored ordered callee set translated again");
             if (phase == 1) original_vector_id = program->id;
             if (phase >= 2)
               Require(name, "ordered helper identity", (program->id == original_vector_id) == (phase == 3),
