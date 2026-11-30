@@ -2,7 +2,10 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/stallReport.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/gpuTimes.h"
 
 #include <algorithm>
 #include <optional>
@@ -147,6 +150,11 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::Finish() {
+	Common::DebugCounters::ScopedTimer finish_timer(
+	    Common::DebugCounters::Counter::SchedulerFinishes,
+	    Common::DebugCounters::Counter::SchedulerFinishNs);
+	Common::StallReport::CostScope finish_cost(Common::StallReport::Cost::Finish, true);
+	const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::Finish);
 	CheckActive();
 	if (!m_command.IsInvalid()) {
 		Submit();
@@ -237,7 +245,10 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 			m_priority_operations.pop();
 			m_priority_active_tick = operation.tick;
 		}
-		m_master.Wait(operation.tick);
+		{
+			const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::Background);
+			m_master.Wait(operation.tick);
+		}
 		if (!stop.stop_requested()) {
 			RunOperation(std::move(operation.callback));
 		}
@@ -296,6 +307,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
+	if (GpuTimes::Enabled()) GpuTimes::Get().Begin(m_graphics, m_command.m_buffer);
 	m_dynamic_state.Invalidate();
 	return m_command;
 }
@@ -303,6 +315,19 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 
+	if (GpuTimes::Enabled()) {
+		m_command.EndRendering();
+		GpuTimes::Get().End(m_command.m_buffer, CurrentTick());
+	}
+	if (DirectReadEnabled()) {
+		// The CPU can read what this submit wrote once its tick is done.
+		m_command.EndRendering();
+		vk::MemoryBarrier barrier {};
+		barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		m_command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eHost, {}, 1,
+		                                   &barrier, 0, nullptr, 0, nullptr);
+	}
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
@@ -340,6 +365,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 
 	m_command.m_buffer = nullptr;
+	if (GpuTimes::Enabled()) GpuTimes::Get().Poll([this](uint64_t done) { return IsFree(done); });
 	return tick;
 }
 

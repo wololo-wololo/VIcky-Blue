@@ -1,8 +1,11 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
+#include "common/stallReport.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/tableWatch.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
 
@@ -83,15 +86,33 @@ void RecordUnmap(uint64_t size, int64_t start, int64_t run_start, int64_t run_en
 
 } // namespace
 
+static RenderContext* g_table_watch_context = nullptr;
+
+static uint64_t TableVersionOf(uint64_t address, uint64_t size) {
+	auto* context = g_table_watch_context;
+	if (context == nullptr || size == 0 || !GuestGpu::IsGpuThread()) return 0;
+	return context->TableVersion(address, size);
+}
+
+uint64_t RenderContext::TableVersion(uint64_t address, uint64_t size) {
+	if (!IsMapped(address, size) || m_buffer_cache.HasGpuDirtyBytes(address, size)) return 0;
+	return TableWatch::Get().Version(m_page_manager, address, size);
+}
+
 RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store)
     : m_graphics(graphics), m_render_executor(*this), m_command_scheduler(*this, graphics),
-      m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()),
-      m_pipeline_cache(graphics, &m_image_heap, shader_store), m_sampler_cache(graphics),
+      m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()), m_sampler_cache(graphics),
       m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache),
       m_resolve_cache(*this), m_texture_cache(graphics, m_command_scheduler, m_page_manager,
 	                                          m_buffer_cache, m_resolve_cache),
-      m_image_heap(*this, m_page_manager), m_occlusion_queries(graphics, m_command_scheduler) {
+      m_image_heap(*this, m_page_manager), m_pipeline_cache(graphics, &m_image_heap, shader_store),
+      m_occlusion_queries(graphics, m_command_scheduler) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	if (TableWatch::Enabled()) {
+		g_table_watch_context = this;
+		g_table_version       = &TableVersionOf;
+		g_backing_written     = [](uint64_t address, uint64_t size) noexcept { TableWatch::Get().BackingWritten(address, size); };
+	}
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
@@ -100,6 +121,9 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 RenderContext::~RenderContext() {
 	ShutdownGpu();
 	m_command_scheduler.Shutdown();
+	g_table_version       = nullptr;
+	g_backing_written     = nullptr;
+	g_table_watch_context = nullptr;
 }
 
 void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
@@ -147,6 +171,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+		TableWatch::Get().InvalidateMemory(m_page_manager, fault_vaddr, fault_size);
 	} else {
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 	}
@@ -158,11 +183,15 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	if (tick == 0) {
 		return false;
 	}
+	const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::WriteBack);
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);
 	} else if (tick == m_command_scheduler.CurrentTick()) {
-		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+		GetGpu().SendCommandSync([this, tick] {
+			const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::WriteBack);
+			m_command_scheduler.Wait(tick);
+		});
 	}
 	m_command_scheduler.WaitPriorityOperations(tick);
 	return true;
@@ -178,6 +207,7 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
+	TableWatch::Get().InvalidateMemory(m_page_manager, vaddr, size);
 	return true;
 }
 
@@ -219,6 +249,11 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     m_command_scheduler.HasPendingPriorityOperations())) {
 			const auto finish_start = trace ? NowNs() : 0;
 			const auto tick         = m_command_scheduler.CurrentTick();
+			Common::DebugCounters::ScopedTimer drain_timer(
+			    Common::DebugCounters::Counter::UnmapDrains,
+			    Common::DebugCounters::Counter::UnmapDrainNs);
+			Common::StallReport::CostScope drain_cost(Common::StallReport::Cost::UnmapDrain);
+			const Common::StallReport::WaitSiteScope wait_site(Common::StallReport::WaitSite::UnmapDrain);
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);
 			if (trace) {
@@ -227,8 +262,10 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			}
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
+		m_buffer_cache.ForgetTableTrust(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
+		TableWatch::Get().UnmapMemory(m_page_manager, vaddr, size);
 		{
 			std::lock_guard lock(m_mapped_ranges_mutex);
 			m_mapped_ranges.Subtract(vaddr, size);
@@ -260,12 +297,16 @@ void RenderContext::PrepareBda() {
 }
 
 void RenderContext::RunGarbageCollector() {
+	Common::StallReport::CostScope cleanup_cost(Common::StallReport::Cost::Cleanup);
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
 	}
 	m_image_heap.RunGarbageCollector();
-	m_texture_cache.ProcessDownloadImages();
+	{
+		Common::StallReport::CostScope downloads_cost(Common::StallReport::Cost::Downloads);
+		m_texture_cache.ProcessDownloadImages();
+	}
 	m_texture_cache.RunGarbageCollector();
 	m_buffer_cache.RunGarbageCollector();
 	if (m_ray_tracing) {

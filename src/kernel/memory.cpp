@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/accessBitmap.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -805,7 +806,9 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 }
 
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
-	return g_guest_address_space->TryWriteBacking(vaddr, data, size);
+	const bool written = g_guest_address_space->TryWriteBacking(vaddr, data, size);
+	if (Graphics::g_backing_written != nullptr) Graphics::g_backing_written(vaddr, size);
+	return written;
 }
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
@@ -818,7 +821,8 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 			return false;
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
-		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
+		if (buffers.HasGpuDirtyBytes(vaddr, size) && !buffers.CanSpeculate(vaddr, size)) {
+			if (buffers.TryReadDirect(vaddr, data, size, false)) return true;
 			buffers.ReadMemory(vaddr, size);
 		}
 	}

@@ -18,7 +18,12 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/memory.h"
 
+#include "graphics/host_gpu/vulkanCommon.h"
+
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fmt/format.h>
 #include <array>
 #include <bit>
 #include <cinttypes>
@@ -225,8 +230,10 @@ void TextureCache::RegisterImage(ImageId id) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
 	image.registered = true;
+	// A remembered big-table bind looks for images at its candidates' addresses again.
+	m_buffer_cache.BumpEpochs(data.address, 1);
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
-	m_resolve_cache.Invalidate();
+	m_resolve_cache.Invalidate(data);
 	m_total_used_memory += image.AccountedSize();
 }
 
@@ -249,7 +256,8 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_lru_cache.Free(image.lru_id);
 	m_total_used_memory -= image.AccountedSize();
 	image.registered = false;
-	m_resolve_cache.Invalidate();
+	m_resolve_cache.Invalidate(image.info.data);
+	if (image.info.metadata.range.size != 0) m_resolve_cache.Invalidate(image.info.metadata.range);
 }
 
 void TextureCache::DeleteImage(ImageId id) {
@@ -281,7 +289,40 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 }
 
+// Heap elements whose images overlap in guest memory can free each other's image at each lookup,
+// which makes the whole heap re-resolve at each call. KYTY_HEAP_CHURN_MAX (default 3): after so many
+// frees for one address in one frame, heap lookups make no more images there until the next frame.
+void TextureCache::NoteHeapFree(ImageId id) {
+	const auto& image = m_slot_images[id];
+	if (!image.registered) return;
+	if (m_heap_lookup == nullptr) {
+		m_other_frees += image.heap_refs.load(std::memory_order_relaxed) != 0u;
+		return;
+	}
+	++m_heap_frees;
+	auto& churn = m_heap_churn[m_heap_lookup->data.address];
+	if (churn.frame != m_gc_tick) {
+		churn.frame = m_gc_tick;
+		churn.count = churn.depth_count = 0;
+	}
+	++(m_heap_lookup->IsDepth() ? churn.depth_count : churn.count);
+	++churn.total;
+	if (churn.text.empty() && churn.count + churn.depth_count > 1) {
+		const auto describe = [](const ImageInfo& info) {
+			return fmt::format("{:x}+{:x} {}x{}x{} type {} levels {} layers {} format {} tile {} pitch {} samples {} meta {} host {}",
+			                   info.data.address, info.data.size, info.extent.width, info.extent.height, info.extent.depth,
+			                   static_cast<uint32_t>(info.type), info.resources.levels, info.resources.layers,
+			                   static_cast<uint32_t>(info.guest_format), static_cast<uint32_t>(info.tile_mode), info.pitch,
+			                   info.samples, static_cast<uint32_t>(info.metadata.kind), vk::to_string(info.pixel_format));
+		};
+		churn.text = fmt::format("wanted [{}] freed [{}, GPU-written {}, buffer-written {}, heap refs {}]", describe(*m_heap_lookup),
+		                         describe(image.info), image.IsGpuModified(), image.IsBufferModified(),
+		                         image.heap_refs.load(std::memory_order_relaxed));
+	}
+}
+
 void TextureCache::FreeImage(ImageId id) {
+	NoteHeapFree(id);
 	m_slot_images[id].ClearGpuModified();
 	DeleteImage(id);
 }
@@ -732,6 +773,11 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 
 namespace BcAlias {
 
+// BC blocks are 8 or 16 bytes, and a raw alias has texels of the same size.
+static bool MayAlias(const ImageInfo& info) {
+	return info.samples == 1 && (info.bytes_per_block == 8 || info.bytes_per_block == 16);
+}
+
 bool Matches(const ImageInfo& requested, const ImageInfo& cached) {
 	return requested.guest_format != cached.guest_format &&
 	       requested.IsBlock() != cached.IsBlock() &&
@@ -794,7 +840,24 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	                      requested.resources.levels == cached.info.resources.levels &&
 	                      requested.resources.layers < cached.info.resources.layers;
 	if (!raw_view && BcAlias::Matches(requested, cached.info) && !cached.IsCpuDirty()) {
-		BcAlias::Resolve(*this, cached_id, merged_id);
+		// PS5: image heaps also select a BC image and a raw block image of one of its mips at
+		// once, at different addresses. Retiring the selected one makes its element stale; its
+		// lookup then retires this image, and so on at every draw. A read that finds a selected
+		// alias holding no GPU write keeps it: both upload from guest memory, and a GPU write to
+		// either reaches the other through PublishBcAliasWrites.
+		const bool keep = binding == BindingType::Texture &&
+		                  cached.heap_refs.load(std::memory_order_relaxed) != 0u &&
+		                  !cached.IsGpuModified() &&
+		                  (!merged_id || !m_slot_images[merged_id].IsGpuModified());
+		static const bool keep_on = [] {
+			const char* value = std::getenv("KYTY_BC_ALIAS_KEEP");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (keep && keep_on) {
+			++m_bc_kept;
+		} else {
+			BcAlias::Resolve(*this, cached_id, merged_id);
+		}
 		return {merged_id};
 	}
 	const bool safe_to_delete = m_gc_tick - cached.tick_accessed_last > NumFramesBeforeRemoval &&
@@ -1032,6 +1095,8 @@ void TextureCache::InitializeImage(ImageId id) {
 
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                        uint32_t metadata_base_layer) {
+	m_clear_settled = false;
+	m_clear_codes.clear();
 	if (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 	    desc.info.metadata.kind != ImageMetadataKind::Cmask) {
 		return;
@@ -1045,6 +1110,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		// Native color metadata must not retain a reused HTile clear flag.
 		m_surface_metas.erase(range.address);
 		if (range.size == 0 || view.level_count != 1) {
+			m_clear_settled = true;
 			return;
 		}
 	}
@@ -1076,20 +1142,56 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		mip = mips[view.base_level];
 	}
 	if (mip.size == 0) {
+		m_clear_settled = true;
 		return;
 	}
 	const GuestRange viewed {range.address + slice_size * first + mip.offset,
 	                         slice_size * (count - 1) + mip.size};
 	const auto run = [&](uint32_t slice) { return viewed.address + slice_size * slice; };
+	// DCC key 0x10 says that each block's first texel holds its clear value. The guest writes
+	// one value to all of them, so the first texel of the image fills it.
+	static const bool allow_single = [] {
+		const char* value = std::getenv("KYTY_DCC_SINGLE");
+		return value == nullptr || value[0] != '0';
+	}();
+	const bool single = allow_single && desc.info.metadata.kind == ImageMetadataKind::Dcc &&
+	                    desc.info.samples == 1 && !desc.info.IsDepth() && !desc.info.IsVolume() &&
+	                    desc.type != BindingType::VideoOut && count <= 16u &&
+	                    vk::blockExtent(view.format)[0] == 1 && [&] {
+		                    std::scoped_lock lock {m_lock};
+		                    const auto&      image = m_slot_images[id];
+		                    return !image.info.IsDepth() && image.backing.samples == 1 &&
+		                           image.backing.image_type == vk::ImageType::e2D &&
+		                           static_cast<bool>(image.backing.usage &
+		                                             vk::ImageUsageFlagBits::eColorAttachment) &&
+		                           vk::blockSize(image.backing.format) == vk::blockSize(view.format) &&
+		                           static_cast<bool>(
+		                               m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
+		                               vk::FormatFeatureFlagBits::eColorAttachment);
+	                    }();
+	const auto fill_single = [&](Image& image, uint32_t slice,
+	                             const vk::ConditionalRenderingBeginInfoEXT* predicate) {
+		m_blit_helper.CopyFillTexel(image, view.format, view.base_level, image_first + slice);
+		const auto command = m_scheduler.Current().Handle();
+		const auto area    = BeginColorRendering(image, view.format, view.base_level,
+		                                         image_first + slice, 1, nullptr, command);
+		if (predicate != nullptr) command.beginConditionalRenderingEXT(predicate);
+		m_blit_helper.FillTarget(view.format, area);
+		if (predicate != nullptr) command.endConditionalRenderingEXT();
+		command.endRendering();
+	};
 	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
 		std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
 		uint32_t keys = 0;
-		for (uint32_t key = 0; key < clears.size(); key++) {
+		for (uint32_t key = 0; key < TileManager::SingleClearSlot; key++) {
 			clears[key].aspectMask = vk::ImageAspectFlagBits::eColor;
 			if (DecodeColorClear(desc, static_cast<uint8_t>(key << 5u),
 			                     clears[key].clearValue.color)) {
 				keys |= 1u << key;
 			}
+		}
+		if (single) {
+			keys |= 1u << TileManager::SingleClearSlot;
 		}
 		// No selected key to clear, or none left since the last check.
 		bool checked = true;
@@ -1097,6 +1199,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			checked = m_buffer_cache.IsColorMetadataChecked(run(slice), mip.size, keys);
 		}
 		if (checked) {
+			m_clear_settled = true;
 			return;
 		}
 		{
@@ -1130,7 +1233,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				vk::ClearRect rect {.rect = area, .layerCount = 1};
 				for (uint32_t slice = 0; slice < count; slice++) {
 					rect.baseArrayLayer = slice;
-					for (uint32_t key = 0; key < clears.size(); key++) {
+					for (uint32_t key = 0; key < TileManager::SingleClearSlot; key++) {
 						if ((keys & (1u << key)) != 0) {
 							const vk::ConditionalRenderingBeginInfoEXT predicate {
 							    .buffer = predicates,
@@ -1142,6 +1245,13 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					}
 				}
 				command.endRendering();
+				for (uint32_t slice = 0; slice < count && single; slice++) {
+					const vk::ConditionalRenderingBeginInfoEXT predicate {
+					    .buffer = predicates,
+					    .offset = (slice * clears.size() + TileManager::SingleClearSlot) *
+					              sizeof(uint32_t)};
+					fill_single(image, slice, &predicate);
+				}
 				CommitGpuWrite(image);
 				return;
 			}
@@ -1154,6 +1264,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		    Common::DebugCounters::Counter::ColorMetadataReadbackNs);
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
 	}
+	m_buffer_cache.WatchColorMetadata(viewed.address, viewed.size);
+	m_clear_settled = true;
 	for (uint32_t slice = 0; slice < count; slice++) {
 		const auto address = run(slice);
 		uint8_t code = 0;
@@ -1161,9 +1273,12 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			EXIT("TextureCache: failed to read color metadata backing\n");
 		}
 		vk::ClearValue clear {};
-		if (!DecodeColorClear(desc, code, clear.color)) {
+		const bool fill = single && code == 0x10u;
+		if (!fill && !DecodeColorClear(desc, code, clear.color)) {
+			m_clear_codes.push_back({address, code});
 			continue;
 		}
+		m_clear_settled = false;
 		std::array<uint8_t, MetadataBlockSize> block;
 		std::array<uint8_t, MetadataBlockSize> codes;
 		codes.fill(code);
@@ -1180,13 +1295,17 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		}
 		{
 			std::scoped_lock lock {m_lock};
-			const auto& image = m_slot_images[id];
+			auto& image = m_slot_images[id];
 			const bool depth = image.info.IsDepth();
 			if (depth) {
 				const auto value = clear.color.float32[0];
 				clear.depthStencil = {value, 0u};
 			}
-			ClearImage(m_scheduler.Current(), id, depth ? image.backing.format : view.format,
+			if (fill) {
+				InitializeImage(id);
+				fill_single(image, slice, nullptr);
+				CommitGpuWrite(image);
+			} else ClearImage(m_scheduler.Current(), id, depth ? image.backing.format : view.format,
 			           {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
 			            view.base_level, view.level_count,
 			            image_first + slice, 1}, clear);
@@ -1263,7 +1382,8 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	auto& record = m_slot_images[association];
 	TouchImage(record);
 	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
-		m_resolve_cache.Invalidate();
+		m_resolve_cache.Invalidate(stencil);
+		m_resolve_cache.Invalidate(depth.info.data);
 		// A standalone stencil target can become the stencil plane of this combined target.
 		// Preserve its last GPU writes before the record begins referring to its new owner.
 		if (!record.depth_id && record.backing.format == vk::Format::eS8Uint &&
@@ -1313,6 +1433,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 	ImageId result {};
 	{
 		std::scoped_lock lock {m_lock};
+		struct HeapLookup {
+			const ImageInfo*& lookup;
+			~HeapLookup() { lookup = nullptr; }
+		} heap_lookup {m_heap_lookup};
+		m_heap_lookup = desc.heap ? &desc.info : nullptr;
 		Common::SmallVector<ImageId, 8> candidates;
 		ForEachImageInRegion(desc.info.data.address, desc.info.data.size,
 		                     [&](ImageId id, Image&) { candidates.push_back(id); });
@@ -1346,6 +1471,30 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
+		if (!result && desc.heap && candidates.size() != 0 && !m_heap_churn.empty()) {
+			static const auto limit = [] {
+				const char* value = std::getenv("KYTY_HEAP_CHURN_MAX");
+				return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 3u;
+			}();
+			const auto churn = m_heap_churn.find(desc.info.data.address);
+			// A depth-compare element exists for every descriptor of a table, also for color images
+			// that no shader compares. Its lookup turns the image into a depth image, the next storage
+			// write turns it back, and so on. Only the compare element goes empty then, never the plain one.
+			static const auto depth_limit = [] {
+				const char* value = std::getenv("KYTY_HEAP_DEPTH_CHURN");
+				return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 2u;
+			}();
+			if (churn != m_heap_churn.end() && churn->second.frame == m_gc_tick) {
+				if (desc.info.IsDepth() && depth_limit != 0u && churn->second.depth_count >= depth_limit) {
+					++m_heap_depth_stops;
+					return {};
+				}
+				if (limit != 0u && churn->second.count >= limit) {
+					++m_heap_churn_stops;
+					return {};
+				}
+			}
+		}
 		if (!result) {
 			// Later candidates resolve against a view's container and keep its layout, so
 			// only a new view replaces the view's mip and layer.
@@ -1362,6 +1511,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			}
 			// PS5: image heaps hold a descriptor per dynamic-resolution extent of a render target,
 			// and only one extent at an address holds data, so heap lookups create no second one.
+			static const bool strict = [] {
+				const char* value = std::getenv("KYTY_HEAP_EXTENT_STRICT");
+				return value == nullptr || value[0] != '0';
+			}();
 			if (!result && desc.heap &&
 			    std::any_of(candidates.begin(), candidates.end(), [&](ImageId id) {
 				    const auto* image = m_slot_images.try_get(id);
@@ -1369,8 +1522,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
 					       image->info.data.address == desc.info.data.address &&
 					       image->info.type == desc.info.type &&
-					       image->info.extent != desc.info.extent;
+					       image->info.extent != desc.info.extent &&
+					       // KYTY_HEAP_EXTENT_STRICT=0: a streamed texture may take over the memory of an older one.
+					       (strict || image->usage.render_target || image->usage.video_out ||
+					        image->info.IsDepth() || image->IsGpuModified() || image->IsBufferModified());
 			    })) {
+				++m_heap_extent_stops;
+				if (const auto* first = m_slot_images.try_get(*candidates.begin()); first != nullptr && m_heap_extent_text.empty()) {
+					const auto& cached = first->info;
+					m_heap_extent_text = fmt::format("{:x} wanted {}x{} format {}, there {:x} {}x{} format {}",
+					                                 desc.info.data.address, desc.info.extent.width, desc.info.extent.height,
+					                                 static_cast<uint32_t>(desc.info.guest_format), cached.data.address,
+					                                 cached.extent.width, cached.extent.height,
+					                                 static_cast<uint32_t>(cached.guest_format));
+				}
 				return {};
 			}
 		} else if (block_alias) {
@@ -1647,7 +1812,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
 		if (inserted) {
-			m_resolve_cache.Invalidate();
+			m_resolve_cache.Invalidate(desc.info.metadata.range);
 		}
 		if (inserted && image.info.htile_initial_clear) {
 			metadata->second.clear_mask.set();
@@ -1686,9 +1851,72 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
+	// The first write since the image last matched its guest bytes. A later write leaves the
+	// image GPU-current, so a pending entry still covers it.
+	const bool first_write = !image.SafeToDownload();
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
+	if (first_write && !image.depth_id && image.registered && HasHeapBcAlias(image)) {
+		m_bc_alias_writes.push_back(image.info.data);
+	}
+}
+
+bool TextureCache::IsCleanBcAlias(const Image& alias, const Image& image) {
+	return &alias != &image && alias.registered && !alias.depth_id && !alias.IsGpuModified() &&
+	       alias.info.metadata.compression == VideoOutCompression::Uncompressed &&
+	       BcAlias::Matches(alias.info, image.info);
+}
+
+bool TextureCache::HasHeapBcAlias(const Image& image) {
+	if (!BcAlias::MayAlias(image.info)) {
+		return false;
+	}
+	bool found = false;
+	ForEachImageInRegion(image.info.data.address, image.info.data.size, [&](ImageId, Image& alias) {
+		found = alias.heap_refs.load(std::memory_order_relaxed) != 0u && IsCleanBcAlias(alias, image);
+		return found;
+	});
+	return found;
+}
+
+void TextureCache::PublishBcAliasWrites() {
+	std::scoped_lock lock {m_lock};
+	if (m_bc_alias_writes.empty()) {
+		return;
+	}
+	const auto writes = std::exchange(m_bc_alias_writes, {});
+	for (const auto& range: writes) {
+		Common::SmallVector<ImageId, 8> written;
+		ForEachImageInRegion(range.address, range.size, [&](ImageId id, Image& image) {
+			if (!image.depth_id && image.SafeToDownload() && BcAlias::MayAlias(image.info)) {
+				written.push_back(id);
+			}
+		});
+		for (const auto id: written) {
+			auto& image = m_slot_images[id];
+			if (!image.registered || !image.SafeToDownload()) {
+				continue;
+			}
+			Common::SmallVector<ImageId, 8> aliases;
+			ForEachImageInRegion(image.info.data.address, image.info.data.size,
+			                     [&](ImageId alias_id, Image& alias) {
+				                     if (IsCleanBcAlias(alias, image)) {
+					                     aliases.push_back(alias_id);
+				                     }
+			                     });
+			// An image that cannot be downloaded leaves its aliases with their guest bytes, as
+			// BcAlias::Resolve leaves the image it was asked for.
+			if (aliases.size() == 0 || !BcAlias::Publish(*this, image)) {
+				continue;
+			}
+			// Each alias, heap-selected or not, uploads the published bytes at its next refresh: an
+			// image heap refreshes it at this discovery, a binding when it acquires the texture.
+			for (const auto alias_id: aliases) {
+				m_slot_images[alias_id].MarkBufferModified();
+			}
+		}
+	}
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -1981,6 +2209,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 		return false;
 	}
 	ForgetColorMetadataChecks(image.info.data.address, copy_size);
+	NoteWritten(image.info.data.address, copy_size);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	return true;
 }
@@ -2065,6 +2294,21 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		image.ClearGpuModified();
 		image.MarkBufferModified();
 	});
+}
+
+bool TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
+                                           std::span<const uint64_t> starts) {
+	std::scoped_lock lock {m_lock};
+	bool             found = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		if (!std::ranges::binary_search(starts, image.info.data.address)) {
+			return;
+		}
+		image.ClearGpuModified();
+		image.MarkBufferModified();
+		found = true;
+	});
+	return found;
 }
 
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
@@ -2207,6 +2451,7 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	m_resolve_cache.Invalidate({address, size});
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
@@ -2226,6 +2471,56 @@ void TextureCache::RunGarbageCollector() {
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
+	static auto report = std::chrono::steady_clock::now();
+	if (const auto now = std::chrono::steady_clock::now(); now - report >= std::chrono::seconds(5)) {
+		report = now;
+		{
+			std::vector<std::pair<uint64_t, const HeapChurn*>> top;
+			for (const auto& [address, churn]: m_heap_churn) {
+				if (churn.total > 20u) top.emplace_back(churn.total, &churn);
+			}
+			std::ranges::sort(top, [](const auto& a, const auto& b) { return a.first > b.first; });
+			auto text = fmt::format("HEAPCHURN image heap lookups freed {} images, {} lookups stopped, other frees of heap images {}, compare lookups stopped {}, other-extent lookups empty {} ({}), BC aliases kept {}",
+			                        m_heap_frees, m_heap_churn_stops, m_other_frees, m_heap_depth_stops, m_heap_extent_stops,
+			                        m_heap_extent_text, m_bc_kept);
+			for (size_t i = 0; i < top.size() && i < 4; ++i) text += fmt::format(" | {} times: {}", top[i].first, top[i].second->text);
+			Log::WriteToConsoleAndLog(text + "\n");
+			m_heap_churn.clear();
+			m_heap_churn_stops = m_heap_frees = m_other_frees = 0;
+			m_heap_depth_stops = m_heap_extent_stops = m_bc_kept = 0;
+			m_heap_extent_text.clear();
+		}
+		uint64_t count = 0, local = 0, remote = 0, held = 0, held_bytes = 0, idle = 0, idle_bytes = 0, targets = 0;
+		const auto size_of = [&](const Image& image, bool& device_local) -> uint64_t {
+			if (image.backing.allocation == nullptr) return 0;
+			VmaAllocationInfo     info {};
+			VkMemoryPropertyFlags properties = 0;
+			vmaGetAllocationInfo(m_graphics.allocator, image.backing.allocation, &info);
+			vmaGetAllocationMemoryProperties(m_graphics.allocator, image.backing.allocation, &properties);
+			device_local = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+			return info.size;
+		};
+		m_slot_images.ForEach([&](ImageId, const Image& image) {
+			bool       device_local = true;
+			const auto bytes        = size_of(image, device_local);
+			++count;
+			(device_local ? local : remote) += bytes;
+			if (image.heap_refs.load(std::memory_order_relaxed) != 0u) {
+				++held;
+				held_bytes += bytes;
+			}
+			if (image.IsGpuModified()) targets += bytes;
+		});
+		m_lru_cache.ForEachItemBelow(tick > 4 ? tick - 4 : 0, [&](ImageId id) {
+			bool device_local = true;
+			++idle;
+			idle_bytes += size_of(m_slot_images[id], device_local);
+		});
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "VRAMCOST images {}: {} MB in video memory, {} MB in system memory, held by the image heap {} with {} MB, GPU-written {} MB, "
+		    "not used for 4 frames: {} with {} MB\n",
+		    count, local >> 20u, remote >> 20u, held, held_bytes >> 20u, targets >> 20u, idle, idle_bytes >> 20u));
+	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
@@ -2241,7 +2536,11 @@ void TextureCache::RunGarbageCollector() {
 			age       = 80;
 			deletions = 20;
 		}
-		age = std::min(age, tick);
+		static const auto gc_frames = [] {
+			const char* value = std::getenv("KYTY_GC_FRAMES");
+			return value != nullptr ? std::max<uint64_t>(std::strtoull(value, nullptr, 10), 4) : 160;
+		}();
+		age = std::min({age, gc_frames, tick});
 		std::vector<ImageId> candidates;
 		// Deleting depth recursively deletes its stencil association, so finish LRU traversal
 		// first.

@@ -26,6 +26,20 @@ public:
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	// Marks what a bind remembered about these bytes as stale. Regions that nothing tracks
+	// yet have no remembered bind.
+	void BumpEpochs(uint64_t vaddr, uint64_t size) noexcept {
+		if (size == 0) return;
+		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			manager->BumpEpochs(offset, bytes);
+		});
+	}
+	[[nodiscard]] const std::atomic_uint32_t* EpochAt(uint64_t vaddr) {
+		const auto index   = vaddr / TRACKER_REGION_SIZE;
+		auto*      manager = m_regions[index].load(std::memory_order_acquire);
+		if (manager == nullptr) manager = GetOrCreateRegion(index);
+		return &manager->Epoch(vaddr % TRACKER_REGION_SIZE);
+	}
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {

@@ -1,6 +1,8 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/profiler.h"
+#include "common/stallReport.h"
+#include "graphics/host_gpu/renderer/gpuTimes.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -79,6 +81,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pColorAttachments    = colors.data();
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
+	if (GpuTimes::Detailed()) GpuTimes::Get().Stamp(Handle(), GpuTimes::Kind::Other, 0);
 	Handle().beginRendering(rendering);
 	m_render_state = state;
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
@@ -93,6 +96,7 @@ void CommandBuffer::EndRendering() const {
 	}
 	Handle().endRendering();
 	m_rendering = false;
+	if (GpuTimes::Detailed()) GpuTimes::Get().Stamp(Handle(), GpuTimes::Kind::Pass, Common::StallReport::t_bind_hash);
 }
 
 } // namespace Libs::Graphics

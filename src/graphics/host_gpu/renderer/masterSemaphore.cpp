@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/stallReport.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 namespace Libs::Graphics {
@@ -50,7 +51,11 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	Common::StallReport::GpuScope stall(Common::StallReport::Activity::WaitHostFence, nullptr, 0,
+	                                    tick, m_gpu_tick.load(std::memory_order_acquire));
+	const auto wait_start = Common::StallReport::SteadyNowNs();
+	const auto result     = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	Common::StallReport::NoteWait(Common::StallReport::SteadyNowNs() - wait_start);
 	if (result != vk::Result::eSuccess) {
 		EXIT("GPU wait for tick %llu failed: %s\n", static_cast<unsigned long long>(tick),
 		     vk::to_string(result).c_str());
