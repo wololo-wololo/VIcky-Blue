@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/dispatchThreadCounts.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -11,6 +12,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -143,8 +145,10 @@ public:
 
 	void DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
 	                    uint32_t thread_group_z, uint32_t mode, bool async_compute);
-	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
-	                      bool async_compute);
+	// False when a dispatch with thread dimensions needs its thread counts read on the host and
+	// passed to DispatchDirect; nothing was recorded then.
+	[[nodiscard]] bool DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+	                                    bool async_compute);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
@@ -224,6 +228,7 @@ private:
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+	std::unique_ptr<DispatchThreadCounts> m_dispatch_thread_counts;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 

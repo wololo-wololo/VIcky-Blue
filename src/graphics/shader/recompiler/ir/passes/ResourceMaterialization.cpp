@@ -1768,6 +1768,12 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
+bool UsesWorkgroupCounts(const ResourcePlan& program) {
+	return std::ranges::any_of(program.descriptor_sources, [](const DescriptorSource& source) {
+		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
+	});
+}
+
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
