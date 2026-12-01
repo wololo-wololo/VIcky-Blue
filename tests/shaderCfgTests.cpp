@@ -4086,6 +4086,146 @@ void TestPixelAncillaryLayerInput() {
   ExpectFatal([&] { (void)RecompileForTest(dpp, options); },
               "DPP write without BOUND_CTRL silently replaced the ancillary value");
 #endif
+
+  // Copies (Identity) of the packed input are looked through: the uses behind them decide
+  // whether it can be replaced.
+  enum class PackedUse {
+    SelectFalse,
+    SelectTrue,
+    Phi,
+    PhiOrZero,
+    Raw,
+    SelectFalseAndRaw,
+    Reference,
+    SelectFalseThenReferenceCopy,
+    ReferenceThenSelectFalseCopy
+  };
+  for (const uint32_t copies : {0u, 1u, 2u}) {
+    for (const auto use :
+         {PackedUse::SelectFalse, PackedUse::SelectTrue, PackedUse::Phi, PackedUse::PhiOrZero,
+          PackedUse::Raw, PackedUse::SelectFalseAndRaw, PackedUse::Reference,
+          PackedUse::SelectFalseThenReferenceCopy, PackedUse::ReferenceThenSelectFalseCopy}) {
+      Program program;
+      program.stage = ShaderType::Pixel;
+      for (uint32_t id = 0; id < 2u; ++id) {
+        program.block_storage.push_back(std::make_unique<Block>());
+        program.blocks.push_back(program.block_storage.back().get());
+        program.blocks.back()->id = id;
+      }
+      auto *entry = program.blocks[0];
+      auto *loop = program.blocks[1];
+      entry->AddBranch(loop);
+      loop->AddBranch(loop);
+      IREmitter e(entry);
+      const auto packed = e.Emit(
+          ValueOpcode::GetBuiltin,
+          {Value(static_cast<uint32_t>(StageInputKind::PackedAncillary)), Value(0u)});
+      auto *source = packed.TryInstruction();
+      const auto condition =
+          e.INotEqual(e.GetUserData(static_cast<ScalarReg>(0)), U32(Value(0u)));
+      const auto other = e.GetUserData(static_cast<ScalarReg>(1));
+      const auto field = e.Emit(ValueOpcode::BitFieldUExtract, {packed, Value(8u), Value(4u)});
+      // A value replaced before its later uses are added leaves a copy that still has uses.
+      const auto copy_of = [&](Value value) {
+        auto &alias = entry->AppendNewInst(ValueOpcode::IAdd32, {value, Value(0u)});
+        alias.ReplaceUsesWith(value);
+        return Value(&alias);
+      };
+      Value copy = packed;
+      for (uint32_t i = 0; i < copies; ++i) {
+        copy = copy_of(copy);
+      }
+      const auto keep = [&](Value value) { e.Emit(ValueOpcode::IAdd32, {value, other}); };
+      Inst *select = nullptr;
+      Inst *phi = nullptr;
+      if (use == PackedUse::SelectFalse || use == PackedUse::SelectFalseAndRaw) {
+        const auto value = e.Emit(ValueOpcode::SelectU32, {condition, field, copy});
+        select = value.TryInstruction();
+        keep(value);
+      }
+      if (use == PackedUse::SelectTrue) {
+        keep(e.Emit(ValueOpcode::SelectU32, {condition, copy, field}));
+      }
+      if (use == PackedUse::Raw || use == PackedUse::SelectFalseAndRaw) {
+        keep(field);
+        keep(e.Emit(ValueOpcode::BitwiseXor32, {copy, other}));
+      }
+      if (use == PackedUse::Reference) {
+        // It has no uses, but its side effect still reads the packed input.
+        keep(field);
+        e.Emit(ValueOpcode::ReferenceU32, {copy});
+      }
+      if (use == PackedUse::SelectFalseThenReferenceCopy ||
+          use == PackedUse::ReferenceThenSelectFalseCopy) {
+        // Two copies of the same value: every one of them has to be checked.
+        const auto first = copy_of(copy);
+        const auto second = copy_of(copy);
+        const bool select_first = use == PackedUse::SelectFalseThenReferenceCopy;
+        keep(e.Emit(ValueOpcode::SelectU32, {condition, field, select_first ? first : second}));
+        e.Emit(ValueOpcode::ReferenceU32, {select_first ? second : first});
+      }
+      if (use == PackedUse::Phi || use == PackedUse::PhiOrZero) {
+        keep(field);
+        phi = &loop->AppendNewInst(ValueOpcode::Phi);
+        phi->SetFlags(Type::U32);
+        IREmitter body(loop);
+        const auto next = body.Emit(ValueOpcode::IAdd32, {Value(phi), other});
+        phi->AddPhiOperand(entry, copy);
+        phi->AddPhiOperand(loop, use == PackedUse::Phi ? Value(next) : Value(0u));
+      }
+      ConstantPropagationPass(program.blocks, 64u);
+      const auto *input = field.TryInstruction()->Arg(0).Resolve().TryInstruction();
+      Check(input != nullptr && input->GetOpcode() == ValueOpcode::GetBuiltin &&
+                input->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::SampleId)),
+            "packed ancillary field was not lowered to the sample index");
+      const auto name = " (use " + std::to_string(static_cast<uint32_t>(use)) + ", copies " +
+                        std::to_string(copies) + ")";
+      const bool replaced = packed.Resolve() == Value(0u);
+      const bool allowed = use == PackedUse::SelectFalse || use == PackedUse::Phi ||
+                           use == PackedUse::PhiOrZero;
+      Check(replaced == allowed,
+            ((allowed ? "packed ancillary input kept behind allowed uses"
+                      : "packed ancillary input was replaced despite an unsupported use") +
+             name).c_str());
+      if (!allowed) {
+        Check(source->GetOpcode() == ValueOpcode::GetBuiltin,
+              ("unsupported packed ancillary use lost its input" + name).c_str());
+      } else if (select != nullptr) {
+        Check(select->Arg(2).Resolve() == Value(0u),
+              ("select kept the packed ancillary input" + name).c_str());
+      } else if (use == PackedUse::PhiOrZero) {
+        // Both inputs are zero now, but the phi folds only if it is visited again.
+        Check(Value(phi).Resolve() == Value(0u),
+              ("phi behind a replaced packed input was not revisited" + name).c_str());
+      } else {
+        Check(phi->Arg(0).Resolve() == Value(0u),
+              ("phi kept the packed ancillary input" + name).c_str());
+      }
+    }
+  }
+  {
+    // Stack use must not grow with the number of copies.
+    Program program;
+    program.stage = ShaderType::Pixel;
+    program.block_storage.push_back(std::make_unique<Block>());
+    program.blocks.push_back(program.block_storage.back().get());
+    auto *entry = program.blocks[0];
+    IREmitter e(entry);
+    const auto packed = e.Emit(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::PackedAncillary)), Value(0u)});
+    const auto field = e.Emit(ValueOpcode::BitFieldUExtract, {packed, Value(8u), Value(4u)});
+    e.Emit(ValueOpcode::ReferenceU32, {field});
+    auto copy = packed;
+    for (uint32_t i = 0; i < 200000u; ++i) {
+      auto &alias = entry->AppendNewInst(ValueOpcode::IAdd32, {copy, Value(0u)});
+      alias.ReplaceUsesWith(copy);
+      copy = Value(&alias);
+    }
+    ConstantPropagationPass(program.blocks, 64u);
+    Check(packed.Resolve() == Value(0u),
+          "packed ancillary input kept behind a long chain of unused copies");
+  }
 }
 
 void TestGraphicsCreateInterpolantMapping() {

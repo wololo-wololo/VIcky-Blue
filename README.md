@@ -100,6 +100,11 @@ Known state:
     `TEMPORARY COMPUTE DISPATCH SKIP` lines, and graphics resource specialization failures are
     fatal again ([#15](https://github.com/wololo-wololo/VIcky-Blue/issues/15)); the compute
     specialization skip stays a non-fatal workaround.
+- Some pixel shaders stop the emulator with "packed pixel ancillary input has an unsupported live
+  use" ([#24](https://github.com/wololo-wololo/VIcky-Blue/issues/24)). The check for leftover uses
+  of that input stopped at copies left by earlier replacements. It now checks the uses behind those
+  copies, and any unsupported live use still stops the emulator. Unit tests cover this, but no
+  run of the target title has yet shown an affected shader translating.
 - Two system library functions the title calls are not implemented yet
   ([#5](https://github.com/wololo-wololo/VIcky-Blue/issues/5), [#6](https://github.com/wololo-wololo/VIcky-Blue/issues/6)).
 - The title needs `KYTY_LARGE_MEMORY=1` set to get enough guest memory ([#9](https://github.com/wololo-wololo/VIcky-Blue/issues/9)).

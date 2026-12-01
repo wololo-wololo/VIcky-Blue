@@ -969,21 +969,36 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	};
 	drain();
 	// Normalize retained PHI/select values only after every supported field read has
-	// been lowered; direct raw consumers remain unsupported.
+	// been lowered; direct raw consumers remain unsupported. A replaced value can leave a
+	// copy (Identity) that still has uses, so the uses behind copies are checked instead.
+	std::vector<const Inst*> copies;
+	const auto has_only_retained_uses = [&copies](const Inst& source) {
+		copies.assign(1, &source);
+		for (size_t i = 0; i < copies.size(); ++i) {
+			const auto* value = copies[i];
+			for (const auto& use: value->Uses()) {
+				const auto& user = *use.user;
+				if (user.GetOpcode() == ValueOpcode::Identity) {
+					copies.push_back(&user);
+					continue;
+				}
+				if (!user.HasUses() && !user.MayHaveSideEffects()) {
+					continue;
+				}
+				if (user.GetOpcode() != ValueOpcode::Phi &&
+				    (user.GetOpcode() != ValueOpcode::SelectU32 || use.operand != 2u)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	};
 	bool normalized;
 	do {
 		normalized = false;
 		for (auto* source: worklist.lowered_ancillary) {
 			if (source->GetOpcode() == ValueOpcode::Identity) continue;
-			const bool retained_only = std::ranges::all_of(source->Uses(), [](const Use& use) {
-				const auto& user = *use.user;
-				if (!user.HasUses() && !user.MayHaveSideEffects()) {
-					return true;
-				}
-				return user.GetOpcode() == ValueOpcode::Phi ||
-				       (user.GetOpcode() == ValueOpcode::SelectU32 && use.operand == 2u);
-			});
-			if (retained_only) {
+			if (has_only_retained_uses(*source)) {
 				worklist.QueueUsers(source->Uses());
 				Replace(*source, Value(0u));
 				normalized = true;
