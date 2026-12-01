@@ -35,6 +35,12 @@ public:
 		}
 	}
 
+	// The same for sorted and disjoint ranges that have no GPU-modified bytes, in linear time.
+	template <typename Ranges>
+	void NoteNewMarkings(const Ranges& ranges) {
+		m_current.AddSorted(ranges);
+	}
+
 	// A packet that orders command fetch after earlier GPU work.
 	void Advance() {
 		if (!m_current.Empty()) {

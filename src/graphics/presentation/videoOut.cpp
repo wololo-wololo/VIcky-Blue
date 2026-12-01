@@ -1890,25 +1890,6 @@ KYTY_SYSV_ABI int VideoOutSetWindowModeMargins(int handle, int top, int bottom) 
 	return OK;
 }
 
-// The target title calls this once, as (handle, 0, 0), right after sceVideoOutOpen and before it
-// sets its buffer attributes, and ignores the result. By its name it sets the color space the
-// video output blends its planes in; presentation here has a single plane, so the values are only
-// validated and logged. The exact meaning of the arguments is not known.
-KYTY_SYSV_ABI int VideoOutSetGlobalBlendSpace(int handle, int blend_space, int arg) {
-	PRINT_NAME();
-
-	[[maybe_unused]] auto* ctx = DriverState().Get(handle);
-	if (ctx == nullptr) {
-		return VIDEO_OUT_ERROR_INVALID_HANDLE;
-	}
-
-	LOGF("\t blend_space = %d\n"
-	     "\t arg         = %d\n",
-	     blend_space, arg);
-
-	return OK;
-}
-
 KYTY_SYSV_ABI int VideoOutLatencyControlWaitBeforeInput(int handle) {
 	PRINT_NAME();
 
@@ -1956,6 +1937,20 @@ KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* s
 	}
 
 	return DriverState().Get(handle) == nullptr ? VIDEO_OUT_ERROR_INVALID_HANDLE : OK;
+}
+
+KYTY_SYSV_ABI int VideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_t option) {
+	PRINT_NAME();
+
+	if (DriverState().Get(handle) == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+
+	LOGF("\t space = %" PRIu32 "\n"
+	     "\t option = %" PRIu32 "\n",
+	     space, option);
+
+	return OK;
 }
 
 } // namespace Libs::VideoOut

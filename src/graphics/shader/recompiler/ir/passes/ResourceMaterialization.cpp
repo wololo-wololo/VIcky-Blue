@@ -22,6 +22,54 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 
 namespace {
 uint32_t g_runtime_layout_min_candidates = 256u;
+
+// A runtime-layout table's candidate slots: a power of two of at least RuntimeLayoutMinSlots and
+// never fewer than the plan padded to before, so its descriptor array, and the module, stay the
+// same while candidates come and go.
+uint32_t RuntimeLayoutSlots(const ResourcePlan& plan, uint32_t root, uint32_t candidates) {
+	if (plan.runtime_layout_slots.size() <= root) plan.runtime_layout_slots.resize(root + 1u, 0u);
+	auto& slots = plan.runtime_layout_slots[root];
+	slots = std::max(slots, std::bit_ceil(std::max(candidates, RuntimeLayoutMinSlots)));
+	return slots;
+}
+
+// Every indirect buffer, image, or sampler root gets a fixed directory word in flattened_srt
+// right after the SRT reads. That word holds the runtime offset of its mapping table, so growing
+// or shrinking an earlier table never shifts another resource's indirect_mapping_offset.
+template <class P>
+uint32_t IndirectMappingDirectorySize(const P& program) {
+	uint32_t count = 0;
+	const auto has_indirect = [&](uint32_t source) {
+		return source < program.descriptor_sources.size() &&
+		       program.descriptor_sources[source].indirect_descriptor.has_value();
+	};
+	for (const auto& b: program.info.buffers) count += has_indirect(b.source);
+	for (const auto& img: program.info.images) count += has_indirect(img.source);
+	for (const auto& s: program.info.samplers) count += has_indirect(s.source);
+	return count;
+}
+
+template <class P>
+uint32_t IndirectMappingDirectorySlot(const P& program, uint32_t kind, uint32_t index) {
+	uint32_t slot = static_cast<uint32_t>(program.srt_reads.size());
+	const auto has_indirect = [&](uint32_t source) {
+		return source < program.descriptor_sources.size() &&
+		       program.descriptor_sources[source].indirect_descriptor.has_value();
+	};
+	for (uint32_t i = 0; i < program.info.buffers.size(); ++i) {
+		if (kind == 0u && i == index) return slot;
+		slot += has_indirect(program.info.buffers[i].source);
+	}
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		if (kind == 1u && i == index) return slot;
+		slot += has_indirect(program.info.images[i].source);
+	}
+	for (uint32_t i = 0; i < program.info.samplers.size(); ++i) {
+		if (kind == 2u && i == index) return slot;
+		slot += has_indirect(program.info.samplers[i].source);
+	}
+	return slot;
+}
 } // namespace
 
 uint32_t RuntimeLayoutMinCandidates() {
@@ -30,6 +78,11 @@ uint32_t RuntimeLayoutMinCandidates() {
 
 void SetRuntimeLayoutMinCandidatesForTests(uint32_t candidates) {
 	g_runtime_layout_min_candidates = candidates;
+}
+
+uint32_t RuntimeLayoutMinCandidates(const ResourcePlan& plan) {
+	return plan.runtime_layout_min_candidates != 0u ? plan.runtime_layout_min_candidates
+	                                                : g_runtime_layout_min_candidates;
 }
 
 namespace {
@@ -812,9 +865,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				                                view)) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
 					if (view.kinds.empty()) return true;
+					const auto dir_slot = IndirectMappingDirectorySlot(program, 1u, resource_index);
+					snapshot.flattened_srt[dir_slot] = static_cast<uint32_t>(snapshot.flattened_srt.size());
 					auto root = root_resource;
 					root.indirect_root = resource_index;
-					root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+					root.indirect_mapping_offset = dir_slot;
 					root.heap = true;
 					specializations[resource_index] = root;
 					snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
@@ -850,7 +905,30 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 			const auto mapping_offset = snapshot.flattened_srt.size();
 			snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
-			for (uint32_t word = 0; word < count; ++word) {
+			// Most dispatches find a large buffer table unchanged: comparing its words is much
+			// cheaper than normalizing and interning its rows again.
+			ResourcePlan::BufferTable* known = nullptr;
+			bool                       reuse = false;
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
+				if (bulk) {
+					if (program.buffer_tables.size() <= resource_index)
+						program.buffer_tables.resize(resource_index + 1u);
+					known = &program.buffer_tables[resource_index];
+					reuse = !known->candidates.empty() && known->first == first &&
+					        known->step == step && known->count == count &&
+					        known->words == heap_words;
+				}
+			}
+			if (reuse) {
+				auto child = root_resource;
+				child.indirect_root = resource_index;
+				descriptors.insert(descriptors.end(), known->candidates.begin(), known->candidates.end());
+				specializations.resize(specializations.size() + known->candidates.size(), child);
+				snapshot.flattened_srt.resize(mapping_offset);
+				snapshot.flattened_srt.insert(snapshot.flattened_srt.end(), known->mapping.begin(),
+				                              known->mapping.end());
+			}
+			for (uint32_t word = 0; !reuse && word < count; ++word) {
 				const auto table_offset = affine ? first + word * step : uint64_t {word} * 4u;
 				uint64_t pointer_base = 0u;
 				if (pointer != nullptr) {
@@ -891,15 +969,38 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					snapshot.flattened_srt[mapping_offset + 1u + mapping_word] = ordinal;
 				}
 			}
+			if (known != nullptr && !reuse) {
+				if (descriptors.size() - children_begin >= RuntimeLayoutMinCandidates(program)) {
+					// Not swapped: heap_words may have grown for a larger table of the plan.
+					if (known->words.capacity() / 2u > heap_words.size())
+						*known = ResourcePlan::BufferTable();
+					known->words.assign(heap_words.begin(), heap_words.end());
+					known->first = first;
+					known->step  = step;
+					known->count = count;
+					known->candidates.assign(
+					    descriptors.begin() + static_cast<std::ptrdiff_t>(children_begin), descriptors.end());
+					known->mapping.assign(
+					    snapshot.flattened_srt.begin() + static_cast<std::ptrdiff_t>(mapping_offset),
+					    snapshot.flattened_srt.end());
+				} else {
+					*known = ResourcePlan::BufferTable();
+				}
+			}
 
 			if (descriptors.size() == children_begin) {
 				snapshot.flattened_srt.resize(mapping_offset);
 			} else {
 				snapshot.flattened_srt[mapping_offset] =
 				    static_cast<uint32_t>(snapshot.flattened_srt.size() - mapping_offset - 1u);
+				constexpr uint32_t kind = std::is_same_v<Specialization, ResourceSpecialization::Buffer> ? 0u
+				                        : std::is_same_v<Specialization, ResourceSpecialization::Image> ? 1u
+				                                                                                        : 2u;
+				const auto dir_slot = IndirectMappingDirectorySlot(program, kind, resource_index);
+				snapshot.flattened_srt[dir_slot] = static_cast<uint32_t>(mapping_offset);
 				auto& root = specializations[resource_index];
 				root.indirect_root = resource_index;
-				root.indirect_mapping_offset = static_cast<uint32_t>(mapping_offset);
+				root.indirect_mapping_offset = dir_slot;
 				root.indirect_search_iterations = 0u;
 				if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
 					// A large table keeps its candidates' layouts in runtime words after the
@@ -907,11 +1008,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					// candidates to a power of two, so its rows do not specialize the module.
 					const auto children = static_cast<uint32_t>(descriptors.size() - children_begin);
 					if (pointer == nullptr && !program.info.buffers[resource_index].atomic &&
-					    children >= RuntimeLayoutMinCandidates()) {
+					    children >= RuntimeLayoutMinCandidates(program)) {
 						root.runtime_layout = true;
 						auto child = root_resource;
 						child.indirect_root = resource_index;
-						for (auto padded = std::bit_ceil(children); padded > children; --padded) {
+						for (auto padded = RuntimeLayoutSlots(program, resource_index, children); padded > children; --padded) {
 							descriptors.push_back({.dword_count = dword_count});
 							specializations.push_back(child);
 						}
@@ -1004,18 +1105,23 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	if (descriptors.size() == children_begin) {
 		snapshot.flattened_srt.resize(mapping_offset);
 	} else {
+		constexpr uint32_t kind = std::is_same_v<Specialization, ResourceSpecialization::Buffer> ? 0u
+		                        : std::is_same_v<Specialization, ResourceSpecialization::Image> ? 1u
+		                                                                                        : 2u;
+		const auto dir_slot = IndirectMappingDirectorySlot(program, kind, resource_index);
+		snapshot.flattened_srt[dir_slot] = static_cast<uint32_t>(mapping_offset);
 		auto& root                      = specializations[resource_index];
 		root.indirect_root              = resource_index;
-		root.indirect_mapping_offset = static_cast<uint32_t>(mapping_offset);
+		root.indirect_mapping_offset    = dir_slot;
 		root.indirect_search_iterations = std::bit_width(key_count);
 		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Buffer>) {
 			// As for plain tables; the runtime words follow the key/ordinal pairs.
 			const auto children = static_cast<uint32_t>(descriptors.size() - children_begin);
-			if (!program.info.buffers[resource_index].atomic && children >= RuntimeLayoutMinCandidates()) {
+			if (!program.info.buffers[resource_index].atomic && children >= RuntimeLayoutMinCandidates(program)) {
 				root.runtime_layout = true;
 				auto child = root_resource;
 				child.indirect_root = resource_index;
-				for (auto padded = std::bit_ceil(children); padded > children; --padded) {
+				for (auto padded = RuntimeLayoutSlots(program, resource_index, children); padded > children; --padded) {
 					descriptors.push_back({.dword_count = dword_count});
 					specializations.push_back(child);
 				}
@@ -1214,8 +1320,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    specialization.images[base_index].indirect_search_iterations == 0u &&
 			    !source->indirect_descriptor->pointer_table) {
 				const auto& indirect = *source->indirect_descriptor;
-				const size_t mapping = specialization.images[base_index].indirect_mapping_offset;
 				const auto& flat = snapshot.flattened_srt;
+				const size_t dir = specialization.images[base_index].indirect_mapping_offset;
+				const size_t mapping = dir < flat.size() ? flat[dir] : flat.size();
 				if (mapping < flat.size() && flat[mapping] <= flat.size() - mapping - 1u) {
 					uint32_t ordinal = 0;
 					for (size_t child = program.info.images.size(); child <= i; ++child)
@@ -1239,15 +1346,18 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		if (root.indirect_root != root_index) {
 			continue;
 		}
-		const auto key_count = root.indirect_mapping_offset < snapshot.flattened_srt.size()
-		                           ? snapshot.flattened_srt[root.indirect_mapping_offset]
+		const auto dir = root.indirect_mapping_offset;
+		const auto mapping =
+		    dir < snapshot.flattened_srt.size() ? snapshot.flattened_srt[dir] : UINT32_MAX;
+		const auto key_count = mapping < snapshot.flattened_srt.size()
+		                           ? snapshot.flattened_srt[mapping]
 		                           : 0u;
 		// A heap maps its slot count and slot address; tables map each key.
 		size_t mapping_words = 3u;
 		if (!root.heap)
 			mapping_words = 1u + size_t {key_count} * (root.indirect_search_iterations == 0u ? 1u : 2u);
-		if (key_count == 0u ||
-		    root.indirect_mapping_offset + mapping_words > snapshot.flattened_srt.size()) {
+		if (key_count == 0u || mapping >= snapshot.flattened_srt.size() ||
+		    mapping + mapping_words > snapshot.flattened_srt.size()) {
 			return SpecializationFail("indirect image specialization has an invalid key mapping");
 		}
 		uint32_t exemplar       = ImageResource::NoIndirectImage;
@@ -1595,32 +1705,45 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.srt_plan_complete          = program.srt_plan_complete;
 	plan.resource_tracking_complete = program.resource_tracking_complete;
 
+	RuntimeValueValidator any_values(program, RuntimeValueType::Any);
+	RuntimeValueValidator integer_values(program, RuntimeValueType::Integer);
+	RuntimeValueValidator immutable_values(program, RuntimeValueType::ImmutableInteger);
 	std::unordered_map<const Inst*, Inst*> cloned;
+	std::unordered_map<const Inst*, Value> forwarded; // Values cloned as another value.
 	std::function<Value(Value)>            Clone = [&](Value value) -> Value {
 		value              = value.Resolve();
 		const auto* source = value.TryInstruction();
 		if (source == nullptr) {
 			return value;
 		}
+		// Before the checks below, which can walk the value's whole expression.
+		if (const auto found = cloned.find(source); found != cloned.end()) {
+			return Value(found->second);
+		}
+		if (const auto found = forwarded.find(source); found != forwarded.end()) {
+			return found->second;
+		}
+		const auto forward = [&](Value target) {
+			const auto result = Clone(target);
+			forwarded.emplace(source, result);
+			return result;
+		};
 		if (source->GetOpcode() == ValueOpcode::ReadConst) {
 			const auto slot = source->Arg(1).Resolve();
 			EXIT_IF(!slot.IsImmediate() || slot.GetType() != Type::U32 ||
 			        slot.U32() >= program.srt_reads.size());
-			return Clone(program.srt_reads[slot.U32()].value);
+			return forward(program.srt_reads[slot.U32()].value);
 		}
 		if (source->GetOpcode() == ValueOpcode::ReadFirstLane &&
-		    ValidateRuntimeValue(program, source->Arg(0))) {
+		    any_values.Validate(source->Arg(0))) {
 			// Uniform values need no new EXEC context; preserve their shared evaluation memo.
-			return Clone(source->Arg(0));
+			return forward(source->Arg(0));
 		}
 		if (source->GetOpcode() == ValueOpcode::Phi) {
 			const auto invariant = ResolveInvariantPhi(program, value);
 			if (!invariant.IsEmpty() && invariant != value) {
-				return Clone(invariant);
+				return forward(invariant);
 			}
-		}
-		if (const auto found = cloned.find(source); found != cloned.end()) {
-			return Value(found->second);
 		}
 		if (source->GetOpcode() == ValueOpcode::LoadBufferU32) plan.capture_specialization_reads = true;
 		auto& target =
@@ -1697,7 +1820,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) {
 			uniform_control |= value.GetType() == Type::U1;
-			return ValidateRuntimeValue(program, value, RuntimeValueType::Integer) ? value : Value {};
+			return integer_values.Validate(value) ? value : Value {};
 		}
 		const auto [found, inserted] = predicates.try_emplace(inst);
 		auto& entry = found->second;
@@ -1713,10 +1836,9 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			entry.complete = true;
 			return result = projected;
 		};
-		if (ValidateRuntimeValue(program, value, RuntimeValueType::Integer)) {
+		if (integer_values.Validate(value)) {
 			uniform_control = true;
-			capture_control_reads |=
-			    !ValidateRuntimeValue(program, value, RuntimeValueType::ImmutableInteger);
+			capture_control_reads |= !immutable_values.Validate(value);
 			return finish(Clone(value));
 		}
 		const auto op = inst->GetOpcode();
@@ -1784,6 +1906,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
 		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
 	}
+	snapshot.flattened_srt.resize(
+	    snapshot.flattened_srt.size() + IndirectMappingDirectorySize(program), 0u);
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
 	std::array<uint32_t, 3> workgroup_counts {};
@@ -1899,20 +2023,32 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				    .root = root, .format = buffer.descriptor_format, .swizzle = buffer.descriptor_swizzle,
 				    .empty = (buffer.packed_stride & 0x3fffu) == 0u};
 			};
+			// Tables have many candidates (mostly padding) and few classes, so classes stays
+			// sorted and unique, and a candidate with the last one's class is not looked up.
 			std::vector<ResourceSpecialization::BufferLayoutClass> classes;
 			for (const auto& known: previous)
 				if (known.root == root) classes.push_back(known);
-			for (const auto i: ordinals) classes.push_back(class_of(specialization.buffers[i]));
 			std::ranges::sort(classes);
 			classes.erase(std::unique(classes.begin(), classes.end()), classes.end());
-			const auto mapping = specialization.buffers[root].indirect_mapping_offset;
+			std::optional<ResourceSpecialization::BufferLayoutClass> last;
+			for (const auto i: ordinals) {
+				const auto layout = class_of(specialization.buffers[i]);
+				if (last == layout) continue;
+				last             = layout;
+				const auto found = std::ranges::lower_bound(classes, layout);
+				if (found == classes.end() || *found != layout) classes.insert(found, layout);
+			}
+			const auto dir = specialization.buffers[root].indirect_mapping_offset;
+			const auto mapping = snapshot.flattened_srt[dir];
 			const auto pairs = specialization.buffers[root].indirect_search_iterations != 0u;
 			const auto words = mapping + 1u + snapshot.flattened_srt[mapping] * (pairs ? 2u : 1u);
 			if (words + ordinals.size() > snapshot.flattened_srt.size())
 				return SpecializationFail("runtime layout words are missing");
+			auto found = classes.begin(); // Not empty: the root has a class.
 			for (uint32_t ordinal = 0; ordinal < ordinals.size(); ++ordinal) {
 				auto& buffer = specialization.buffers[ordinals[ordinal]];
-				const auto found = std::ranges::lower_bound(classes, class_of(buffer));
+				if (const auto layout = class_of(buffer); *found != layout)
+					found = std::ranges::lower_bound(classes, layout);
 				snapshot.flattened_srt[words + ordinal] =
 				    static_cast<uint32_t>(found - classes.begin()) | ((buffer.packed_stride & 0x3fffu) << 16u);
 				const auto mapping_offset = buffer.indirect_mapping_offset;
@@ -2054,6 +2190,116 @@ ImageResource ImageHeapResource(const ImageResource& root, uint32_t kind) {
 		resource.cube          = ((kind - 1u) & 1u) != 0u;
 	}
 	return resource;
+}
+
+void CanonicalizeIndirectMappingOffsets(const Program&          program,
+                                        ResourceSpecialization& specialization) {
+	const auto orig_buffers = std::min(program.info.buffers.size(), specialization.buffers.size());
+	for (uint32_t i = 0; i < orig_buffers; ++i) {
+		if (specialization.buffers[i].indirect_root == i) {
+			specialization.buffers[i].indirect_mapping_offset =
+			    IndirectMappingDirectorySlot(program, 0u, i);
+		}
+	}
+	const auto orig_images = std::min(program.info.images.size(), specialization.images.size());
+	for (uint32_t i = 0; i < specialization.images.size(); ++i) {
+		const auto root = specialization.images[i].indirect_root;
+		if (root < orig_images && (i == root || specialization.images[i].heap)) {
+			specialization.images[i].indirect_mapping_offset =
+			    IndirectMappingDirectorySlot(program, 1u, root);
+		}
+	}
+	const auto orig_samplers = std::min(program.info.samplers.size(), specialization.samplers.size());
+	for (uint32_t i = 0; i < orig_samplers; ++i) {
+		if (specialization.samplers[i].indirect_root == i) {
+			specialization.samplers[i].indirect_mapping_offset =
+			    IndirectMappingDirectorySlot(program, 2u, i);
+		}
+	}
+}
+
+// Whether buffer i's layout cannot change a result: see SpecializationCovers.
+static bool LayoutIsUnused(const ResourceSpecialization& specialization, const ResourcePlan& plan,
+                           const ResourceSnapshot& snapshot, size_t i) {
+	if (i >= plan.info.buffers.size() || i >= snapshot.buffers.size()) return false;
+	const auto& base   = plan.info.buffers[i];
+	const auto* source = Source(plan, base.source);
+	if (base.formatted || base.scalar || source == nullptr ||
+	    source->indirect_descriptor.has_value()) {
+		return false;
+	}
+	const auto& buffer = specialization.buffers[i];
+	if (buffer.indirect_root != BufferResource::NoIndirectBuffer || buffer.runtime_layout) {
+		return false;
+	}
+	ShaderBufferResource descriptor;
+	return DecodeBufferDescriptor(snapshot.buffers[i], descriptor) && descriptor.Base48() == 0u;
+}
+
+// Whether modules may be shared at all for these resources: see SpecializationCovers.
+static bool MayShareModules(const ResourcePlan& plan, const ResourceSnapshot& snapshot) {
+	if (plan.stage == ShaderType::Pixel) return true;
+	if (plan.stage != ShaderType::Compute) return false;
+	// Dispatches that specialized on guest memory are never consumed.
+	if (!snapshot.specialization_reads.empty()) return true;
+	// A consumed clear writes a metadata buffer that it does not read.
+	for (size_t i = 0; i < plan.info.buffers.size(); i++) {
+		const auto& buffer = plan.info.buffers[i];
+		if (!buffer.written || buffer.read) continue;
+		const auto*          source = Source(plan, buffer.source);
+		ShaderBufferResource descriptor;
+		if (source == nullptr || source->indirect_descriptor.has_value() ||
+		    i >= snapshot.buffers.size() ||
+		    !DecodeBufferDescriptor(snapshot.buffers[i], descriptor) ||
+		    descriptor.Base48() != 0u) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Whether two entries differ in nothing but the layout.
+static bool SameExceptLayout(ResourceSpecialization::Buffer        a,
+                             const ResourceSpecialization::Buffer& b) {
+	a.packed_stride   = b.packed_stride;
+	a.zero_stride_oob = b.zero_stride_oob;
+	return a == b;
+}
+
+bool SpecializationCovers(const ResourceSpecialization& module,
+                          const ResourceSpecialization& current, const ResourcePlan& plan,
+                          const ResourceSnapshot& snapshot) {
+	if (module.buffers.size() != current.buffers.size() || module.images != current.images ||
+	    module.samplers != current.samplers ||
+	    module.buffer_layout_classes != current.buffer_layout_classes) {
+		return false;
+	}
+	bool differs = false;
+	for (size_t i = 0; i < current.buffers.size(); i++) {
+		if (module.buffers[i] == current.buffers[i]) continue;
+		if (!SameExceptLayout(module.buffers[i], current.buffers[i]) ||
+		    !LayoutIsUnused(current, plan, snapshot, i)) {
+			return false;
+		}
+		differs = true;
+	}
+	return !differs || MayShareModules(plan, snapshot);
+}
+
+void KeepUnboundBufferLayouts(ResourceSpecialization& current, const ResourceSpecialization& known,
+                              const ResourcePlan& plan, const ResourceSnapshot& snapshot) {
+	if (!MayShareModules(plan, snapshot)) return;
+	const auto count = std::min(current.buffers.size(), known.buffers.size());
+	for (size_t i = 0; i < count; i++) {
+		auto&       buffer = current.buffers[i];
+		const auto& layout = known.buffers[i];
+		if ((buffer.packed_stride & 0x3fffu) != 0u || (layout.packed_stride & 0x3fffu) == 0u ||
+		    !SameExceptLayout(layout, buffer) ||
+		    !LayoutIsUnused(current, plan, snapshot, i)) {
+			continue;
+		}
+		buffer = layout;
+	}
 }
 
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization) {
@@ -2379,13 +2625,14 @@ void IoValues(Reader& reader, std::list<Inst>& values, ControlPhis& phis) {
 template <class S, class P> void IoPlan(S& io, P& plan) {
 	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info, descriptor_sources,
 	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
-	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
+	       srt_plan_complete, resource_tracking_complete, runtime_layout_min_candidates, runtime_layout_slots, info, uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys,
+	      buffer_tables] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,
-	      srt_plan_complete, resource_tracking_complete, info, uniform_fill);
+	      srt_plan_complete, resource_tracking_complete, runtime_layout_min_candidates, runtime_layout_slots, info, uniform_fill);
 }
 
 } // namespace
@@ -2394,6 +2641,18 @@ std::vector<uint8_t> SaveResourcePlan(const ResourcePlan& plan) {
 	Writer writer;
 	IoPlan(writer, plan);
 	return std::move(writer.bytes);
+}
+
+void MergeRuntimeLayoutState(ResourcePlan& plan, const ResourcePlan& other) {
+	if (other.runtime_layout_min_candidates != 0u &&
+	    (plan.runtime_layout_min_candidates == 0u ||
+	     other.runtime_layout_min_candidates < plan.runtime_layout_min_candidates)) {
+		plan.runtime_layout_min_candidates = other.runtime_layout_min_candidates;
+	}
+	auto& slots = plan.runtime_layout_slots;
+	if (slots.size() < other.runtime_layout_slots.size()) slots.resize(other.runtime_layout_slots.size(), 0u);
+	for (size_t i = 0; i < other.runtime_layout_slots.size(); ++i)
+		slots[i] = std::max(slots[i], other.runtime_layout_slots[i]);
 }
 
 bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan) {

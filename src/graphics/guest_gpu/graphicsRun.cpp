@@ -10,6 +10,8 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/guest_gpu/pm4ComputeScanner.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -23,6 +25,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -519,6 +523,31 @@ bool GuestGpu::Process(Submission& submission) {
 
 	switch (submission.type) {
 		case SubmissionType::Commands:
+			if (!submission.lookahead_scanned) {
+				ScannedDispatch initial;
+				initial.regs            = cp.GetShCtx().GetCs();
+				initial.user_data_valid = 0xffffu;
+				static const bool trace = std::getenv("KYTY_LOOKAHEAD_PROBE") != nullptr;
+				static uint64_t trace_sequence = 0;
+				const auto scan_start = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+				const auto dispatches = ScanComputeDispatches(submission.commands, initial);
+				const auto scan_end = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+				size_t indirect = 0, uncertain = 0, accepted = 0;
+				for (const auto& dispatch: dispatches) {
+					// As for a draw or dispatch: the window thread saves the cache under this lock.
+					Common::LockGuard render_lock(m_renderer.GetMutex());
+					if (trace) { indirect += dispatch.indirect; uncertain += dispatch.uncertain; }
+					const auto* module = m_renderer.GetPipelineCache().PrecompileComputeProgram(
+					    dispatch, submission.queue_id != 0u);
+					if (trace) accepted += module != nullptr;
+				}
+				if (!dispatches.empty() && trace)
+					std::fprintf(stderr, "lookahead timing: seq=%llu queue=%u dispatches=%zu indirect=%zu uncertain=%zu module_returned=%zu scan_ms=%lld prepare_ms=%lld\n",
+					    static_cast<unsigned long long>(trace_sequence++), submission.queue_id, dispatches.size(), indirect, uncertain, accepted,
+					    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(scan_end - scan_start).count()),
+					    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - scan_end).count()));
+				submission.lookahead_scanned = true;
+			}
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {

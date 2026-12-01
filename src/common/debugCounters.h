@@ -78,6 +78,36 @@ inline void Add(Counter counter, uint64_t value = 1) noexcept {
 	Detail::g_counters[static_cast<int>(counter)].fetch_add(value, std::memory_order_relaxed);
 }
 
+// Guest shader module and pipeline build attempts that any thread finished since the start,
+// failures included. Host helper pipelines are not counted. Unlike the counters above, these count
+// with the panel hidden, so that the log can use them.
+enum class Built { Modules, Pipelines, Flips, Count }; // Flips: presented guest flips.
+
+namespace Detail {
+inline std::atomic<uint64_t> g_built[static_cast<int>(Built::Count)] {};
+} // namespace Detail
+
+[[nodiscard]] inline uint64_t Get(Built built) noexcept {
+	return Detail::g_built[static_cast<int>(built)].load(std::memory_order_relaxed);
+}
+
+// Counts one build when it goes out of scope.
+class ScopedBuilt final {
+public:
+	explicit ScopedBuilt(Built built, bool enabled = true): m_built(built), m_enabled(enabled) {}
+	~ScopedBuilt() {
+		if (m_enabled) {
+			Detail::g_built[static_cast<int>(m_built)].fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	ScopedBuilt(const ScopedBuilt&)            = delete;
+	ScopedBuilt& operator=(const ScopedBuilt&) = delete;
+
+private:
+	Built m_built;
+	bool  m_enabled;
+};
+
 class ScopedTimer final {
 public:
 	explicit ScopedTimer(Counter duration): ScopedTimer(Counter::Count, duration) {}

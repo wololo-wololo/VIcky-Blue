@@ -104,6 +104,7 @@
 #include <optional>
 #include <ranges>
 #include <semaphore>
+#include <random>
 #include <set>
 #include <span>
 #include <sstream>
@@ -208,6 +209,33 @@ struct BufferCacheTestAccess {
   }
 
   static std::mutex &BdaSyncMutex(BufferCache &cache) { return cache.m_bda_sync_mutex; }
+
+  static const RangeSet &GpuModifiedRanges(const BufferCache &cache) {
+    return cache.m_gpu_modified_ranges;
+  }
+  static bool IsUnordered(const BufferCache &cache, uint64_t address, uint64_t size) {
+    return cache.m_fetch_order.IsUnordered(cache.m_gpu_modified_ranges, address, size);
+  }
+  // Buffers that were not touched in the current tick.
+  static std::set<uint32_t> UntouchedBuffers(BufferCache &cache) {
+    std::set<uint32_t> ids;
+    cache.m_lru_cache.ForEachItemBelow(cache.m_gc_tick - 1, [&](BufferId id) {
+      ids.insert(id.index);
+      return false;
+    });
+    return ids;
+  }
+  static void AdvanceGcTick(BufferCache &cache) { ++cache.m_gc_tick; }
+
+  // In the order in which cleanup removes them.
+  static std::vector<BufferId> BuffersByLastUse(BufferCache &cache) {
+    std::vector<BufferId> ids;
+    cache.m_lru_cache.ForEachItemBelow(cache.m_gc_tick, [&](BufferId id) {
+      ids.push_back(id);
+      return false;
+    });
+    return ids;
+  }
 
   static BufferId PageOwner(const BufferCache &cache, uint64_t address) {
     const auto *owner = cache.m_page_table.Find(
@@ -330,6 +358,10 @@ struct ImageHeapTestAccess {
   }
   static size_t IndexCount(const ImageHeap &heap) { return heap.m_index.size(); }
   static size_t HeldCount(const ImageHeap &heap) { return heap.m_held.size(); }
+  // Its CPU watch counts as already released, since nothing added one.
+  static void AddMetadataPage(ImageHeap &heap, uint64_t page) { heap.m_dcc_pages[page] = 1; }
+  // Whether watched metadata was written since the last call.
+  static bool TakeMetadataWritten(ImageHeap &heap) { return heap.m_dcc_dirty.exchange(false); }
   static const auto &Slots(const ImageHeap &heap, size_t memory) {
     return heap.m_memories.at(memory)->views.at(0)->slots;
   }
@@ -737,6 +769,20 @@ struct PipelineCacheTestAccess {
 
   static auto Compiled(const PipelineCache &cache) { return cache.m_compiled; }
 
+  static bool WaitForRecipeWorkers(const PipelineCache &cache) {
+    return cache.WaitForRecipeWorkers(std::chrono::seconds(30));
+  }
+
+  static bool WaitForSpeculativeBuild(PipelineCache &cache, uint64_t module_id) {
+    const auto it = cache.m_speculative_compute_builds.find(module_id);
+    if (it == cache.m_speculative_compute_builds.end()) return false;
+    const auto build = it->second;
+    std::unique_lock lock(build->mutex);
+    if (!build->ready.wait_for(lock, std::chrono::seconds(30), [&] { return build->done; }))
+      return false;
+    return build->success;
+  }
+
   static uint64_t Translations(const PipelineCache& cache) {
     uint64_t count = 0;
     for (const auto& [key, program]: cache.m_program_cache) count += program.translations;
@@ -773,11 +819,29 @@ struct PipelineCacheTestAccess {
   // Gives the cache an empty driver cache saved to `path`.
   static void UseDriverCache(PipelineCache &cache, const std::filesystem::path &path) {
     const vk::PipelineCacheCreateInfo create{};
-    EXIT_IF(cache.m_driver_cache != nullptr ||
-            cache.m_graphics.device.createPipelineCache(&create, nullptr, &cache.m_driver_cache) !=
+    EXIT_IF(cache.m_driver_caches.optimized != nullptr ||
+            cache.m_graphics.device.createPipelineCache(&create, nullptr, &cache.m_driver_caches.optimized) !=
                 vk::Result::eSuccess);
     cache.m_driver_cache_path = path;
   }
+
+  // Loads the shader store with both async builds on. With a `path`, first loads the driver
+  // caches saved there (empty ones if there are none), which destroying the cache saves again.
+  static void WarmUp(PipelineCache &cache, const std::filesystem::path &store,
+                     const std::filesystem::path &path) {
+    EXIT_IF(cache.m_driver_caches.optimized != nullptr || cache.m_driver_caches.fast != nullptr);
+    cache.m_fast_build = cache.m_async_compute = cache.m_async_graphics = true;
+    if (!path.empty()) {
+      cache.m_driver_cache_path = path;
+      cache.m_driver_caches.optimized = cache.LoadDriverCache(path, cache.m_saved_optimized_size);
+      cache.m_fast_driver_cache_path = std::filesystem::path(path).replace_extension(".fast.bin");
+      cache.m_driver_caches.fast =
+          cache.LoadDriverCache(cache.m_fast_driver_cache_path, cache.m_saved_fast_size);
+    }
+    cache.WarmUp(store);
+  }
+
+  static void AdoptRecipeWarmup(PipelineCache &cache) { cache.AdoptRecipeWarmup(nullptr); }
 
   // A due checkpoint has the store thread write the driver cache.
   static void CheckpointDriverCache(PipelineCache &cache, bool due) {
@@ -786,6 +850,12 @@ struct PipelineCacheTestAccess {
   }
 
   static const auto &TessLayouts(const PipelineCache &cache) { return cache.m_tess_layouts; }
+
+  // Whether a start leaves graphics and compute pipelines that need a compile to the workers.
+  static std::array<bool, 2> DefersBuilds(const PipelineCache &cache) {
+    return {cache.m_fast_build && cache.m_async_graphics,
+            cache.m_fast_build && cache.m_async_compute};
+  }
 
   static std::array<size_t, 2> Pipelines(const PipelineCache &cache) {
     return {cache.m_graphics_pipelines.size(), cache.m_compute_pipelines.size()};
@@ -2649,8 +2719,13 @@ public:
       HW::Shader shaders{};
       scheduler.Begin(registers, user_config, shaders);
 
+      std::array<vk::WriteDescriptorSet, 3> writes{};
+      for (uint32_t i = 0; i < writes.size(); i++) {
+        writes[i].descriptorType = bindings[i].descriptorType;
+        writes[i].descriptorCount = bindings[i].descriptorCount;
+      }
       const auto commit = [&] {
-        const auto set = context.GetDescriptorHeap().Commit(layout);
+        const auto set = context.GetDescriptorHeap().Commit(layout, writes);
         Require("DescriptorHeapLargeSet", "allocation", set != nullptr,
                 "ordinary descriptor heap could not allocate an oversized sampler set");
         scheduler.Current().Handle().bindDescriptorSets(
@@ -2670,6 +2745,260 @@ public:
     m_device.destroyPipelineLayout(pipeline_layout, nullptr);
     m_device.destroyDescriptorSetLayout(layout, nullptr);
     std::printf("[host]    %-32s ok\n", "DescriptorHeapLargeSet");
+  }
+
+  // Whether the device can make compute pipelines with these storage and uniform buffer bindings.
+  bool SupportsComputeBindings(std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+    vk::DescriptorSetLayoutCreateInfo create{};
+    create.bindingCount = static_cast<uint32_t>(bindings.size());
+    create.pBindings = bindings.data();
+    vk::DescriptorSetLayoutSupport support{};
+    m_device.getDescriptorSetLayoutSupport(&create, &support);
+    uint32_t storage = 0;
+    uint32_t uniform = 0;
+    for (const auto &binding : bindings) {
+      (binding.descriptorType == vk::DescriptorType::eUniformBuffer ? uniform : storage) +=
+          binding.descriptorCount;
+    }
+    const auto limits = m_physical_device.getProperties().limits;
+    return support.supported && storage <= limits.maxPerStageDescriptorStorageBuffers &&
+           storage <= limits.maxDescriptorSetStorageBuffers &&
+           uniform <= limits.maxPerStageDescriptorUniformBuffers &&
+           uniform <= limits.maxDescriptorSetUniformBuffers &&
+           storage + uniform <= limits.maxPerStageResources;
+  }
+
+  // Large sets: never reused before the GPU has finished with them, reused afterwards, only for
+  // the same layout, and never from the shared pools.
+  void CheckDescriptorHeapSetReuse() {
+    const char *name = "DescriptorHeapSetReuse";
+    EnsureRuntimeContext();
+    constexpr uint32_t large_count = 4096;
+    const auto make_binding = [](uint32_t index, uint32_t count) {
+      return vk::DescriptorSetLayoutBinding{index, vk::DescriptorType::eStorageBuffer, count,
+                                            vk::ShaderStageFlagBits::eCompute};
+    };
+    // Vulkan may give equal layouts the same handle, so the second one has another binding number.
+    const std::array bindings{make_binding(0, large_count), make_binding(1, large_count),
+                              make_binding(0, large_count - 1)};
+    for (const auto &binding : bindings) {
+      if (!SupportsComputeBindings(std::span(&binding, 1))) {
+        std::printf("[host]    %-32s skipped: no device support for such large sets\n", name);
+        return;
+      }
+    }
+    const auto make_layout = [&](const vk::DescriptorSetLayoutBinding &binding) {
+      vk::DescriptorSetLayoutCreateInfo create{};
+      create.bindingCount = 1;
+      create.pBindings = &binding;
+      vk::DescriptorSetLayout layout = nullptr;
+      RequireVk(name, "layout", m_device.createDescriptorSetLayout(&create, nullptr, &layout),
+                "vkCreateDescriptorSetLayout");
+      return layout;
+    };
+    const std::array layouts{make_layout(bindings[0]), make_layout(bindings[1]),
+                             make_layout(bindings[2])};
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &heap = context.GetDescriptorHeap();
+      const auto commit = [&](size_t layout) {
+        vk::WriteDescriptorSet write{};
+        write.dstBinding = bindings[layout].binding;
+        write.descriptorType = bindings[layout].descriptorType;
+        write.descriptorCount = bindings[layout].descriptorCount;
+        const auto set = heap.Commit(layouts[layout], std::span(&write, 1));
+        Require(name, "allocation", set != nullptr, "no descriptor set");
+        return set;
+      };
+
+      const auto pools = heap.PoolCount();
+      const std::array first{commit(0), commit(0), commit(0)};
+      Require(name, "busy sets", first[0] != first[1] && first[0] != first[2] && first[1] != first[2],
+              "a set was given out twice in one tick");
+      Require(name, "own pools", heap.PoolCount() == pools + 3, "large sets did not get their own pools");
+      scheduler.Finish();
+      const auto other = commit(1);
+      Require(name, "other layout", other != first[0] && other != first[1] && other != first[2] &&
+                                        heap.PoolCount() == pools + 4,
+              "a set was reused for another layout");
+      // The oldest use first, and a fourth set only when all three are busy.
+      Require(name, "reuse", commit(0) == first[0] && commit(0) == first[1] && commit(0) == first[2],
+              "finished sets were not reused, oldest first");
+      Require(name, "reuse adds no pool", heap.PoolCount() == pools + 4, "reuse made a pool");
+      const auto fourth = commit(0);
+      Require(name, "busy again",
+              fourth != first[0] && fourth != first[1] && fourth != first[2] && heap.PoolCount() == pools + 5,
+              "a set was reused while the tick of its last use was not finished");
+      const auto before = heap.PoolCount();
+      const auto smaller = commit(2);
+      Require(name, "small set", smaller != commit(2) && heap.PoolCount() == before,
+              "a smaller set did not come from the shared pool");
+      for (uint32_t i = 0; i < 100; i++) {
+        scheduler.Finish();
+        (void)commit(0);
+      }
+      Require(name, "bounded", heap.PoolCount() == before, "pools grew although sets were free");
+    }
+    for (const auto layout : layouts) {
+      m_device.destroyDescriptorSetLayout(layout, nullptr);
+    }
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // A large set with several bindings is not reused while a submission that uses it is blocked.
+  // After that, it is rewritten and used again, and every dispatch uses its own descriptors.
+  void CheckDescriptorHeapLargeSetRewrite() {
+    const char *name = "DescriptorHeapLargeSetRewrite";
+    EnsureRuntimeContext();
+    constexpr uint32_t words = 2048;
+    constexpr uint32_t records = 1024; // Record 0 holds the count.
+    constexpr auto compute = vk::ShaderStageFlagBits::eCompute;
+    constexpr auto storage = vk::DescriptorType::eStorageBuffer;
+    // The shader uses the first two bindings. The others make the set large and add a second type.
+    const std::array<vk::DescriptorSetLayoutBinding, 4> bindings{{
+        {0, storage, 1, compute},
+        {1, storage, 1, compute},
+        {2, storage, 4096, compute},
+        {3, vk::DescriptorType::eUniformBuffer, 2, compute},
+    }};
+    if (!SupportsComputeBindings(bindings)) {
+      std::printf("[host]    %-32s skipped: no device support for such large sets\n", name);
+      return;
+    }
+    vk::DescriptorSetLayoutCreateInfo descriptors{};
+    descriptors.bindingCount = static_cast<uint32_t>(bindings.size());
+    descriptors.pBindings = bindings.data();
+    vk::DescriptorSetLayout descriptor_layout = nullptr;
+    RequireVk(name, "descriptors",
+              m_device.createDescriptorSetLayout(&descriptors, nullptr, &descriptor_layout),
+              "vkCreateDescriptorSetLayout");
+    vk::PipelineLayoutCreateInfo layout_info{};
+    layout_info.setLayoutCount = 1;
+    layout_info.pSetLayouts = &descriptor_layout;
+    vk::PipelineLayout layout = nullptr;
+    RequireVk(name, "layout", m_device.createPipelineLayout(&layout_info, nullptr, &layout),
+              "vkCreatePipelineLayout");
+    const auto module = CompileSPV(FAULT_BUFFER_PROCESS_SPV, m_device);
+    vk::ComputePipelineCreateInfo pipeline_info{};
+    pipeline_info.stage.stage = compute;
+    pipeline_info.stage.module = module;
+    pipeline_info.stage.pName = "main";
+    pipeline_info.layout = layout;
+    vk::Pipeline pipeline = nullptr;
+    RequireVk(name, "pipeline",
+              m_device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &pipeline),
+              "vkCreateComputePipelines");
+    m_device.destroyShaderModule(module, nullptr);
+
+    vk::SemaphoreTypeCreateInfo timeline_type{};
+    timeline_type.semaphoreType = vk::SemaphoreType::eTimeline;
+    vk::SemaphoreCreateInfo gate_info{};
+    gate_info.pNext = &timeline_type;
+    vk::Semaphore gate = nullptr;
+    RequireVk(name, "gate", m_device.createSemaphore(&gate_info, nullptr, &gate),
+              "vkCreateSemaphore");
+
+    auto uniform = CreateHostBuffer(name, 16, vk::BufferUsageFlagBits::eUniformBuffer, {});
+    constexpr std::array<uint32_t, 3> pages{5, 77, 4099};
+    std::array<Buffer, pages.size()> inputs{};
+    std::array<Buffer, pages.size()> outputs{};
+    for (size_t i = 0; i < pages.size(); i++) {
+      std::vector<u32> bits(words, 0);
+      bits[pages[i] / 32] = 1u << (pages[i] % 32);
+      inputs[i] = CreateStorageBuffer(name, bits, words);
+      outputs[i] = CreateStorageBuffer(name, {}, records * 2);
+    }
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &heap = context.GetDescriptorHeap();
+      const auto pools = heap.PoolCount();
+      std::array<vk::WriteDescriptorSet, 4> writes{};
+      for (uint32_t i = 0; i < writes.size(); i++) {
+        writes[i].dstBinding = bindings[i].binding;
+        writes[i].descriptorCount = bindings[i].descriptorCount;
+        writes[i].descriptorType = bindings[i].descriptorType;
+      }
+      const auto release = [&] {
+        vk::SemaphoreSignalInfo signal{};
+        signal.semaphore = gate;
+        signal.value = 1;
+        RequireVk(name, "signal", m_device.signalSemaphore(&signal), "vkSignalSemaphore");
+      };
+      const auto dispatch = [&](size_t index, vk::DescriptorSet set) {
+        const vk::DescriptorBufferInfo input{inputs[index].buffer, 0, inputs[index].size};
+        const vk::DescriptorBufferInfo output{outputs[index].buffer, 0, outputs[index].size};
+        const std::vector<vk::DescriptorBufferInfo> rest(bindings[2].descriptorCount, output);
+        const std::vector<vk::DescriptorBufferInfo> uniforms(
+            bindings[3].descriptorCount,
+            vk::DescriptorBufferInfo{uniform.buffer, 0, uniform.size});
+        const std::array<const vk::DescriptorBufferInfo *, 4> infos{&input, &output, rest.data(),
+                                                                    uniforms.data()};
+        for (uint32_t i = 0; i < writes.size(); i++) {
+          writes[i].dstSet = set;
+          writes[i].pBufferInfo = infos[i];
+        }
+        m_device.updateDescriptorSets(static_cast<uint32_t>(writes.size()), writes.data(), 0,
+                                      nullptr);
+        const auto cmd = scheduler.Current().Handle();
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, 1, &set, 0, nullptr);
+        cmd.dispatch(words / 4 / 64, 1, 1);
+        vk::MemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                            vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+                            nullptr);
+      };
+
+      SubmitInfo blocked;
+      blocked.AddWait(gate, 1);
+      const auto first = heap.Commit(descriptor_layout, writes);
+      dispatch(0, first);
+      scheduler.Flush(blocked);
+      // Checked before the set is updated, which is not allowed while the GPU can still use it.
+      const auto second = heap.Commit(descriptor_layout, writes);
+      if (second == first || heap.PoolCount() != pools + 2) {
+        release();
+        scheduler.Finish();
+        Fail(name, "blocked", "a set was reused while its submission was blocked");
+      }
+      dispatch(1, second);
+      const auto second_tick = scheduler.CurrentTick();
+      scheduler.Flush();
+      release();
+      scheduler.Wait(second_tick);
+      const auto third = heap.Commit(descriptor_layout, writes);
+      Require(name, "rewrite", third == first && heap.PoolCount() == pools + 2,
+              "the first set was not reused after its submission finished");
+      dispatch(2, third);
+      scheduler.Finish();
+    }
+    for (size_t i = 0; i < pages.size(); i++) {
+      const auto out = ReadBuffer(name, outputs[i], records * 2);
+      const uint64_t record = out[2] | (uint64_t{out[3]} << 32);
+      Require(name, "results",
+              out[0] == 1 && record == uint64_t{pages[i]} << BufferCache::CACHING_PAGEBITS,
+              "a dispatch did not use its own descriptors");
+      DestroyBuffer(&inputs[i]);
+      DestroyBuffer(&outputs[i]);
+    }
+    DestroyBuffer(&uniform);
+    m_device.destroySemaphore(gate, nullptr);
+    m_device.destroyPipeline(pipeline, nullptr);
+    m_device.destroyPipelineLayout(layout, nullptr);
+    m_device.destroyDescriptorSetLayout(descriptor_layout, nullptr);
+    std::printf("[host]    %-32s ok\n", name);
   }
 
   void CheckGraphicsPushConstantBank() {
@@ -5790,17 +6119,19 @@ public:
               "wrapped fault batch lost contents of its download window");
 
       constexpr uint64_t page_size = TRACKER_PAGE_SIZE;
-      constexpr uint64_t page_owner_offset = 0x240000;
-      constexpr uint64_t page_owner_size = 0xc0000;
+      constexpr uint64_t page_owner_offset = 0x500000;
+      constexpr uint64_t page_owner_size = 0x4c0000;
       constexpr uint64_t page_fault_offset = page_owner_offset + 0x100;
       constexpr uint64_t page_inside_offset =
           page_owner_offset + page_size - sizeof(uint32_t);
-      // The 512 KiB readback window is clamped to the owner's start.
-      constexpr uint64_t download_window = 0x80000;
-      constexpr uint64_t page_window_offset =
-          page_owner_offset + download_window - sizeof(uint32_t);
+      // The 4 MiB readback window starts with the owner and ends inside it.
+      constexpr uint64_t download_window = 0x400000;
       constexpr uint64_t page_outside_offset =
           page_owner_offset + download_window;
+      constexpr uint64_t page_window_offset =
+          page_outside_offset - sizeof(uint32_t);
+      static_assert((base + page_owner_offset) % download_window == 0 &&
+                    download_window < page_owner_size);
       constexpr uint32_t page_stale = 0x13579bdfu;
       constexpr uint32_t page_value = 0x2468ace0u;
       constexpr std::array page_offsets{
@@ -9521,6 +9852,94 @@ public:
                 "a raw block read did not view the clean BC image, or a raw writer or "
                 "raw image of other levels kept it");
         if (viewed) (void)texture_cache.FindTexture(raw_image, raw);
+      }
+
+      // Image heaps also select a BC texture and a raw block image of one of its mips at once,
+      // at different addresses. Neither heap lookup retires the other (each retirement made the
+      // other element stale, and its lookup retired the first again), and a GPU write to the raw
+      // image still reaches the BC texture.
+      {
+        const uint64_t address = base + 0x2000000;
+        constexpr uint32_t level = 1, levels = 7;
+        auto bc = MakeLinearDesc(address, 0, vk::Format::eBc4UnormBlock,
+            Prospero::BufferFormat::kBc4UNorm, Prospero::ImageType::kColor2D,
+            {256, 512, 1}, 1, 8, 1);
+        bc.info.resources.levels = levels;
+        bc.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        bc.info.UpdateSize();
+        bc.view_info.level_count = levels;
+        bc.heap = true;
+        const auto mip = bc.info.mip_layout[level];
+        Require(name, "heap BC alias layout",
+                mip.offset != 0 && level < bc.info.first_tail_level &&
+                    mip.offset + mip.size <= bc.info.data.size,
+                "the raw mip under test starts at the BC address or lies in the mip tail");
+        std::memset(memory + (address - base), 0xff, bc.info.data.size);
+        auto raw = MakeLinearDesc(address + mip.offset, 0, vk::Format::eR32G32Uint,
+            Prospero::BufferFormat::k32_32UInt, Prospero::ImageType::kColor2D,
+            {mip.pitch, mip.height, 1}, 1, 8, 1);
+        raw.info.tile_mode = bc.info.tile_mode;
+        raw.info.UpdateSize();
+        raw.heap = true;
+
+        auto bc_lookup = bc;
+        const auto bc_image = texture_cache.FindImage(bc_lookup);
+        (void)texture_cache.FindTexture(bc_image, bc_lookup);
+        texture_cache.GetImage(bc_image).heap_refs.fetch_add(1u);
+        auto raw_lookup = raw;
+        const auto raw_image = texture_cache.FindImage(raw_lookup);
+        Require(name, "heap-selected BC alias kept",
+                raw_image && raw_image != bc_image &&
+                    TextureCacheTestAccess::Contains(texture_cache, bc_image),
+                "a raw heap lookup retired the heap-selected BC image");
+        (void)texture_cache.FindTexture(raw_image, raw_lookup);
+        texture_cache.GetImage(raw_image).heap_refs.fetch_add(1u);
+        for (uint32_t round = 0; round < 2; ++round) {
+          auto bc_again = bc;
+          auto raw_again = raw;
+          Require(name, "heap-selected BC aliases coexist",
+                  texture_cache.FindImage(bc_again) == bc_image &&
+                      texture_cache.FindImage(raw_again) == raw_image &&
+                      TextureCacheTestAccess::Contains(texture_cache, bc_image) &&
+                      TextureCacheTestAccess::Contains(texture_cache, raw_image),
+                  "heap lookups of a BC image and its raw mip retired each other");
+        }
+
+        constexpr uint32_t written = 0x2468ace0u;
+        vk::ClearValue clear{};
+        std::fill_n(clear.color.uint32.data(), 4, written);
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), raw_image,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        texture_cache.PublishBcAliasWrites();
+        Require(name, "raw write publishes to its BC alias",
+                TextureCacheTestAccess::Contains(texture_cache, bc_image) &&
+                    TextureCacheTestAccess::Contains(texture_cache, raw_image) &&
+                    !texture_cache.GetImage(raw_image).IsGpuModified() &&
+                    texture_cache.GetImage(bc_image).IsBufferModified(),
+                "a GPU write to the raw mip was not published to the heap-selected BC image");
+        (void)texture_cache.FindTexture(bc_image, bc_lookup);
+        std::vector<vk::BufferImageCopy> probes(2);
+        for (uint32_t probe = 0; probe < probes.size(); ++probe) {
+          probes[probe].bufferOffset = probe * 2 * sizeof(uint32_t);
+          probes[probe].imageSubresource = {vk::ImageAspectFlagBits::eColor,
+                                            probe == 0 ? 0u : level, 0, 1};
+          probes[probe].imageExtent = {4, 4, 1};
+        }
+        const std::vector<uint32_t> expected{UINT32_MAX, UINT32_MAX, written, written};
+        auto readback = CreateHostBuffer(name, expected.size() * sizeof(uint32_t),
+            vk::BufferUsageFlagBits::eTransferDst, std::vector<uint32_t>(expected.size()));
+        texture_cache.GetImage(bc_image).Download(probes, readback.buffer, 0, readback.size);
+        HostReadBarrier(readback.buffer, readback.size, vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        Require(name, "heap BC alias contents",
+                ReadBuffer(name, readback, expected.size()) == expected,
+                "the BC image lost the raw mip's GPU write or its other mips' guest bytes");
+        DestroyBuffer(&readback);
+        texture_cache.GetImage(bc_image).heap_refs.store(0u);
+        texture_cache.GetImage(raw_image).heap_refs.store(0u);
+        TextureCacheTestAccess::DeleteImage(texture_cache, raw_image);
+        TextureCacheTestAccess::DeleteImage(texture_cache, bc_image);
       }
 
       // A write through a separate buffer must not replace untouched image
@@ -13535,6 +13954,357 @@ public:
                 bindings.shader_data[program.bindings.MemorySizeDword()] == 0,
             "an empty storage binding was not a zero-length null descriptor");
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // A large written table binds and changes the same with kept bindings as one row at a time.
+  // Descriptors in reverse order are not kept. Each path runs the same steps from new caches.
+  void CheckKeptTable() {
+    constexpr const char *name = "KeptTable";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t size = 1024 * page;
+    constexpr u32 rows = 4096, steps = 12;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, page, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0, direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *words = static_cast<u32 *>(mapped);
+
+    const auto run = [&](bool kept) {
+      std::vector<std::vector<uint64_t>> trace;
+      for (u32 i = 0; i < size / sizeof(u32); ++i) words[i] = i * 2654435761u;
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &textures = context.GetTextureCache();
+      auto &heap = context.GetImageHeap();
+      auto &executor = context.GetRenderExecutor();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      context.MapMemory(base, size);
+
+      ShaderModule module;
+      module.id = kept ? 1 : 2;
+      auto &program = module.info;
+      program.stage = ShaderType::Compute;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      std::mt19937 random{25};
+      for (u32 i = 0; i < rows; ++i) {
+        program.info.buffers.push_back({.packed_stride = 4, .written = true});
+        program.info.buffers[i].descriptor_index = kept ? i : rows - 1 - i;
+        auto &value = snapshot.buffers.emplace_back();
+        value.dword_count = 4;
+        if (i % 16 == 15) continue; // A null row.
+        // Two areas with untouched pages around them. Rows overlap, touch and cross pages.
+        const uint64_t offset = (i % 2 == 0 ? 8 : 128) * page + random() % (64 * page / 16) * 16;
+        const auto address = base + offset;
+        value.dwords = {static_cast<u32>(address), static_cast<u32>(address >> 32u) | (4u << 16u),
+                        static_cast<u32>(1u + random() % 64u), 0u};
+      }
+      // A row at the image's address, and one that only reaches into it.
+      constexpr uint64_t image_offset = 200 * page;
+      const auto set_row = [&](u32 row, uint64_t offset, u32 records) {
+        snapshot.buffers[row].dwords = {static_cast<u32>(base + offset),
+                                        static_cast<u32>((base + offset) >> 32u) | (4u << 16u),
+                                        records, 0u};
+      };
+      set_row(0, image_offset, 16);
+      set_row(1, image_offset + page - 16, 16);
+      program.bindings.descriptor_counts[0] = rows;
+      program.bindings.descriptor_mask = 1;
+      ShaderStageRuntime runtime{&module, &snapshot};
+      PreparedBindings bindings;
+      std::array<PreparedBindings *, 1> stages{&bindings};
+
+      std::array<ImageId, 2> images;
+      for (u32 i = 0; i < images.size(); ++i) {
+        auto desc = MakeLinearDesc(
+            base + image_offset + i * page, 1024, vk::Format::eR8G8B8A8Unorm,
+            Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D, {16, 16, 1}, 1,
+            4, 1);
+        images[i] = textures.FindImage(desc);
+      }
+      const auto metadata_page = base + 10 * page;
+      ImageHeapTestAccess::AddMetadataPage(heap, metadata_page);
+      auto readback = CreateHostBuffer(name, rows * sizeof(u32),
+                                       vk::BufferUsageFlagBits::eTransferDst, {});
+      const auto address_of = [&](u32 row) {
+        const auto &dwords = snapshot.buffers[row].dwords;
+        return dwords[0] | (uint64_t{dwords[1] & 0xffffu} << 32u);
+      };
+      const auto cpu_write = [&](uint64_t offset, u32 value) {
+        // As a write fault does.
+        cache.InvalidateMemory(base + offset, sizeof(u32));
+        textures.InvalidateMemory(base + offset, sizeof(u32));
+        words[offset / sizeof(u32)] = value;
+      };
+
+      const auto first_rows = snapshot.buffers;
+      const KeptTable *first_table = nullptr;
+      for (u32 step = 0; step < steps; ++step) {
+        switch (step) {
+        case 2: // CPU writes to bytes the table marked, and next to them.
+          for (u32 i = 0; i < 32; ++i) cpu_write(address_of(i * 2) - base, 0x1000u + i);
+          break;
+        case 3: cache.AdvanceFetchEpoch(); break;
+        case 4: // Downloads clear marks.
+          cache.ReadMemory(base + 8 * page, 2 * page);
+          break;
+        case 5: // Joins many of the table's buffers.
+          (void)cache.FindBuffer(base + 4 * page, 100 * page);
+          break;
+        case 6: // GPU contents that a needless upload would lose.
+          for (u32 i = 0; i < 16; ++i) {
+            const auto address = address_of(i * 2);
+            const auto &buffer = cache.GetBuffer(cache.FindBuffer(address, 4));
+            scheduler.Current().Handle().fillBuffer(buffer.Handle(), buffer.Offset(address), 4,
+                                                    0xabc00000u + i);
+          }
+          break;
+        case 7: // Another row set, and a row in a page no row used.
+          set_row(2, 240 * page + 32, 8);
+          set_row(15, 12 * page, 8);
+          cache.AdvanceFetchEpoch();
+          break;
+        case 8: // A write by other work.
+          (void)cache.ObtainBuffer(base + 9 * page, 64, true);
+          break;
+        case 9: // The first row set again.
+          snapshot.buffers = first_rows;
+          cpu_write(140 * page + 4, 0x77u);
+          break;
+        case 10:
+          cache.ReadMemory(base + 8 * page, 64 * page);
+          cache.AdvanceFetchEpoch();
+          break;
+        default: break;
+        }
+        cache.MarkColorMetadataChecked(base + 8 * page, 200 * page, 0x55u);
+        for (const auto id : images) textures.MarkGpuWritten(id);
+        (void)ImageHeapTestAccess::TakeMetadataWritten(heap);
+        BufferCacheTestAccess::AdvanceGcTick(cache);
+
+        executor.PrepareBindings(runtime, bindings);
+        executor.FindBuffers(stages);
+        Require(name, "path", (bindings.table != nullptr) == kept,
+                kept ? "the table was not kept" : "the reversed table was kept");
+        if (step == 0) first_table = bindings.table;
+        Require(name, "reuse", !kept || (bindings.table == first_table) == (step != 7 && step != 8),
+                "step " + std::to_string(step) + " used the wrong kept table");
+        if (step == 11) { // Other work between the two calls.
+          (void)cache.FindBuffer(base + 120 * page, 100 * page);
+        }
+        executor.RebindBuffers(bindings);
+
+        auto &out = trace.emplace_back();
+        out.push_back(ImageHeapTestAccess::TakeMetadataWritten(heap));
+        for (const auto id : images) {
+          const auto &image = textures.GetImage(id);
+          out.push_back(image.IsBufferModified() * 2u + image.IsGpuModified());
+        }
+        const auto untouched = BufferCacheTestAccess::UntouchedBuffers(cache);
+        std::vector<vk::BufferCopy> copies;
+        std::vector<std::pair<vk::Buffer, u32>> sources;
+        for (u32 row = 0; row < rows; ++row) {
+          const auto index = program.info.buffers[row].descriptor_index;
+          const auto &view = bindings.buffers[index];
+          const auto shift =
+              (bindings.shader_data[program.bindings.memory_offset_dword + index / 4] >>
+               (index % 4 * 8)) & 0xffu;
+          const auto bytes = bindings.shader_data[program.bindings.MemorySizeDword() + index];
+          if (!view.buffer) {
+            out.insert(out.end(), {0, view.offset, view.range, shift, bytes});
+            continue;
+          }
+          const auto address = address_of(row);
+          const auto length = snapshot.buffers[row].dwords[2] * 4ull;
+          const auto id = BufferCacheTestAccess::PageOwner(cache, address);
+          const auto &buffer = cache.GetBuffer(id);
+          Require(name, "binding",
+                  buffer.IsInBounds(address, length) && view.buffer == buffer.Handle() &&
+                      view.offset + shift == buffer.Offset(address) &&
+                      view.range == length + shift && bytes == length + shift,
+                  "step " + std::to_string(step) + " row " + std::to_string(row) +
+                      " did not bind its guest range");
+          out.insert(out.end(),
+                     {1, bytes - shift, buffer.CpuAddress() - base, buffer.Size(),
+                      untouched.contains(id.index),
+                      BufferCacheTestAccess::IsUnordered(cache, address, length),
+                      cache.IsColorMetadataChecked(address, length, 0x01u),
+                      cache.IsColorMetadataChecked(address, length, 0x40u)});
+          copies.push_back({buffer.Offset(address), row * sizeof(u32), sizeof(u32)});
+          sources.emplace_back(buffer.Handle(), row);
+        }
+        for (uint64_t at = base; at < base + size; at += TRACKER_PAGE_SIZE) {
+          out.push_back(cache.IsRegionCpuModified(at, TRACKER_PAGE_SIZE) * 2u +
+                        cache.IsRegionGpuModified(at, TRACKER_PAGE_SIZE));
+        }
+        BufferCacheTestAccess::GpuModifiedRanges(cache).ForEach([&](uint64_t begin, uint64_t end) {
+          out.insert(out.end(), {begin - base, end - base});
+        });
+        vk::MemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+        scheduler.Current().Handle().pipelineBarrier(
+            vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1,
+            &barrier, 0, nullptr, 0, nullptr);
+        for (u32 i = 0; i < copies.size(); ++i) {
+          scheduler.Current().Handle().copyBuffer(sources[i].first, readback.buffer, 1, &copies[i]);
+        }
+        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        scheduler.Current().Handle().pipelineBarrier(
+            vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &barrier,
+            0, nullptr, 0, nullptr);
+        scheduler.Finish();
+        const auto contents = ReadBuffer(name, readback, rows);
+        for (const auto &[buffer, row] : sources) out.push_back(contents[row]);
+      }
+      // Where there are no buffers, bindings before the table and then its rows find their buffers
+      // in order. The rows descend by one page each, so the buffer that joins them reserves space
+      // below. Ascending rows would reserve it above. One binding covers the pages of some
+      // rows, so the buffer reserves the space at another row than it would without the binding.
+      constexpr uint64_t cold_page = 700;
+      for (uint64_t i = cold_page - 160; i < size / page - 16; ++i) {
+        Require(name, "cold pages", !BufferCacheTestAccess::PageOwner(cache, base + i * page),
+                "a buffer already covers page " + std::to_string(i));
+      }
+      ShaderModule reader;
+      reader.id = module.id + 2;
+      reader.info = module.info;
+      auto cold = snapshot;
+      for (auto &buffer : reader.info.info.buffers) buffer.descriptor_index += 2;
+      for (u32 i = 0; i < 2; ++i) {
+        reader.info.info.buffers.insert(reader.info.info.buffers.begin(),
+                                        {.packed_stride = 4, .read = true, .formatted = true});
+        reader.info.info.buffers[0].descriptor_index = 1 - i;
+        cold.buffers.insert(cold.buffers.begin(), cold.buffers[0]);
+      }
+      reader.info.bindings.descriptor_counts[0] = rows + 2;
+      const auto set_cold = [&](u32 resource, uint64_t offset, u32 records) {
+        cold.buffers[resource].dwords = {static_cast<u32>(base + offset),
+                                         static_cast<u32>((base + offset) >> 32u) | (4u << 16u),
+                                         records, 0u};
+      };
+      set_cold(0, (cold_page - 12) * page, 4 * page / 4);
+      // Has its own buffer, which is used before those of the rows. Reads of up to a page can be
+      // copied without using a buffer.
+      set_cold(1, 1005 * page, 2 * page / 4);
+      for (u32 row = 0; row < rows; ++row) {
+        cold.buffers[row + 2].dwords = {};
+        if (row < 40) set_cold(row + 2, (cold_page - row) * page + page / 2, page / 4);
+        // Each of these gets its own buffer.
+        if (row >= 40 && row < 120) {
+          set_cold(row + 2, (1000 - 3 * (row - 40)) * page + row % 4 * 4, 16);
+        }
+      }
+      const ShaderStageRuntime reader_runtime{&reader, &cold};
+      executor.PrepareBindings(reader_runtime, bindings);
+      executor.FindBuffers(stages);
+      Require(name, "cold path", (bindings.table != nullptr) == kept,
+              "a table after another binding took the wrong path");
+      auto &layout = trace.emplace_back();
+      for (uint64_t at = base; at < base + size; at += page) {
+        const auto id = BufferCacheTestAccess::PageOwner(cache, at);
+        if (!id) {
+          layout.push_back(0);
+          continue;
+        }
+        const auto &buffer = cache.GetBuffer(id);
+        layout.insert(layout.end(), {1, buffer.CpuAddress() - base, buffer.Size()});
+      }
+      // The rows use their buffers in table order, which decides what cleanup removes first.
+      BufferCacheTestAccess::AdvanceGcTick(cache);
+      executor.RebindBuffers(bindings);
+      for (u32 i = 0; i < rows + 2; ++i) {
+        const auto index = reader.info.info.buffers[i].descriptor_index;
+        const auto &view = bindings.buffers[index];
+        const auto &dwords = cold.buffers[i].dwords;
+        const auto shift =
+            (bindings.shader_data[reader.info.bindings.memory_offset_dword + index / 4] >>
+             (index % 4 * 8)) & 0xffu;
+        const auto bytes = bindings.shader_data[reader.info.bindings.MemorySizeDword() + index];
+        const auto address = dwords[0] | uint64_t{dwords[1] & 0xffffu} << 32u;
+        const auto length = dwords[2] * 4ull;
+        bool same = !view.buffer && view.offset == 0 && view.range == vk::WholeSize &&
+                    shift == 0 && bytes == 0;
+        if (length != 0) {
+          const auto &buffer = cache.GetBuffer(BufferCacheTestAccess::PageOwner(cache, address));
+          same = view.buffer == buffer.Handle() &&
+                 view.offset + shift == buffer.Offset(address) && view.range == length + shift &&
+                 bytes == length + shift;
+        }
+        Require(name, "cold binding", same,
+                "resource " + std::to_string(i) + " did not bind its guest range");
+      }
+      for (const auto id : BufferCacheTestAccess::BuffersByLastUse(cache)) {
+        const auto &buffer = cache.GetBuffer(id);
+        layout.insert(layout.end(), {buffer.CpuAddress() - base, buffer.Size()});
+      }
+      Require(name, "invalid range", !cache.FindCoveringBuffer(uint64_t{1} << 44u, 64),
+              "a range outside guest memory has a buffer");
+
+      if (kept) {
+        const auto table_of = [&](const ShaderModule &user, const auto &resources) {
+          const ShaderStageRuntime user_runtime{&user, &resources};
+          PreparedBindings prepared;
+          executor.PrepareBindings(user_runtime, prepared);
+          std::array<PreparedBindings *, 1> user_stages{&prepared};
+          executor.FindBuffers(user_stages);
+          return prepared.table;
+        };
+        // Fill all kept tables. One with too many varying rows must not replace any of them.
+        for (u32 i = 1; i <= 2; ++i) {
+          set_row(3, 30 * page, 8 + i);
+          Require(name, "fill", table_of(module, snapshot) != nullptr, "a table was not kept");
+        }
+        auto varying = snapshot;
+        for (u32 i = 0; i < 257; ++i) {
+          varying.buffers[i].dwords = {static_cast<u32>(base + size - page),
+                                       static_cast<u32>((base + size - page) >> 32u) | (4u << 16u),
+                                       UINT32_MAX, 0u};
+        }
+        Require(name, "varying rows",
+                table_of(module, varying) == nullptr &&
+                    std::ranges::all_of(cache.GetKeptTables().tables,
+                                        [](const KeptTable &t) { return t.layout.count != 0; }),
+                "a table that could not be kept was used or replaced a kept one");
+
+      }
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+      DestroyBuffer(&readback);
+      return trace;
+    };
+
+    const auto expected = run(false);
+    const auto actual = run(true);
+    for (u32 step = 0; step <= steps; ++step) {
+      const auto &a = expected[step];
+      const auto &b = actual[step];
+      const auto [first, second] = std::ranges::mismatch(a, b);
+      Require(name, "same state", a == b,
+              "step " + std::to_string(step) + " differs at value " +
+                  std::to_string(first - a.begin()) + " of " + std::to_string(a.size()));
+    }
+    // The steps reach every kind of state.
+    const auto has = [&](u32 step, size_t value, uint64_t wanted) {
+      return expected[step][value] == wanted;
+    };
+    Require(name, "coverage", has(0, 0, 1) && has(0, 1, 2) && has(0, 2, 1),
+            "the metadata note, the image at a row's address or the one between rows was wrong");
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // A descriptor the guest left pointing at unmapped memory faults only when the shader touches
@@ -21526,12 +22296,14 @@ public:
       DrawRenderState state{.topology = topology, .ps_active = true,
                             .vertex_info = {vertex}, .ps_input_info = pixel};
       const DrawTargets targets{.depth = depth, .colors = {color}, .color_count = 1};
-      return context.GetPipelineCache().GetGraphicsPipeline(scheduler.Current(), state, targets);
+      return context.GetPipelineCache().GetGraphicsPipeline(
+          scheduler.Current(), state, targets, nullptr, nullptr, /*required=*/true);
     };
     auto &filled = pipeline(true, 2, 2);
     const auto draw = [&](const PipelineCache::Pipeline &selected,
                           uint32_t vertex_count = 3,
-                          std::array<u32, 4> clear_value = {}) {
+                          std::array<u32, 4> clear_value = {},
+                          vk::PrimitiveTopology topology = vk::PrimitiveTopology::eTriangleList) {
       vk::ClearValue clear{};
       clear.color.uint32 = clear_value;
       TextureCacheTestAccess::ClearImage(
@@ -21600,6 +22372,8 @@ public:
         set_stencil(vk::StencilFaceFlagBits::eBack, depth.stencil_back);
       }
       cmd.setAttachmentFeedbackLoopEnableEXT(feedback_aspects);
+      cmd.setPrimitiveTopology(topology);
+      cmd.setPrimitiveRestartEnable(VK_FALSE);
       const vk::DeviceSize offset = 0;
       cmd.bindVertexBuffers(0, 1, &buffer.buffer, &offset);
       cmd.draw(vertex_count, 1, 0, 0);
@@ -22202,7 +22976,8 @@ public:
              .user_data = &native_user_data,
              .code_size_bytes = static_cast<uint32_t>(code.size() * sizeof(u32))});
         native_programs();
-        draw(pipeline(true, 2, 2, false, false, vk::PrimitiveTopology::eTriangleStrip), 4);
+        draw(pipeline(true, 2, 2, false, false, vk::PrimitiveTopology::eTriangleStrip), 4, {},
+             vk::PrimitiveTopology::eTriangleStrip);
         const auto pixels = read_color();
         bool second_triangle = false;
         for (size_t component = 0; component < pixels.size(); component += 4) {
@@ -30251,13 +31026,15 @@ TestCase Vop2SdwaMinU32PreservesWordDestination() {
   using O = ShaderOpcode;
 
   std::vector<u32> code;
+  AppendVMovU32(&code, 30, 0);
+  AppendBufferLoadDword(&code, 12, 30); // Runtime inputs prevent folding.
   AppendVMovLiteral(&code, 10, 0xa1b2c3d4u);
-  AppendVMovU32(&code, 12, 7);
   code.push_back(0x261418f9u);
   code.push_back(0x0686149fu);
   AppendStoreVgpr(&code, 10, 0);
+  AppendVMovU32(&code, 30, 4);
+  AppendBufferLoadDword(&code, 12, 30);
   AppendVMovLiteral(&code, 10, 0xa1b2c3d4u);
-  AppendVMovU32(&code, 12, 64);
   code.push_back(0x261418f9u);
   code.push_back(0x0686149fu);
   AppendStoreVgpr(&code, 10, 1);
@@ -30266,9 +31043,10 @@ TestCase Vop2SdwaMinU32PreservesWordDestination() {
   TestCase test;
   test.name = "Vop2SdwaMinU32PreservesWordDestination";
   test.code = code;
+  test.initial = {7u, 64u};
   test.expected = {0xa1b20007u, 0xa1b2001fu};
-  test.opcodes = {O::V_MOV_B32, O::V_MIN_U32, O::BUFFER_STORE_DWORD,
-                  O::S_ENDPGM};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_MIN_U32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.required_spirv = {" UMin ", "OpSelect"};
   return test;
 }
@@ -30862,7 +31640,7 @@ TestCase VectorAddcWritesPerLaneCarryOut() {
                   O::S_ENDPGM};
   test.decoded_counts = {
       {"V_ADDC_U32 v2, vcc_lo, 0, v26.sdwa(sel=4,sext=1), vcc_lo", 1}};
-  test.ir_counts = {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 3}};
+  test.ir_counts = {{" = BitFieldSExtract ", 1}, {" = ULessThan32 ", 2}};
   test.required_spirv = {"OpBitFieldSExtract"};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
@@ -32771,6 +33549,176 @@ TestCase Vop1MoveRelDestinationSkipsLaneSpill() {
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
   test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+// A loop with M0 derived from IMul32(3, BitFieldUExtract(src, dyn_off, 2)) keeps M0 in [0, 9]
+// with stride 3 across backedges, folding out-of-range and non-multiple V_MOVREL comparisons.
+TestCase Vop1MoveRelBoundedStridedLoop() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "Vop1MoveRelBoundedStridedLoop";
+  // BFE(..., shift=2, width=2): 0x0c -> 3 (M0=9), 0x04 -> 1 (M0=3).
+  test.initial = {0x0cu, 0x04u};
+  auto &code = test.code;
+  AppendVMovLiteral(&code, 0, 0x50000000u);
+  for (u32 reg = 12; reg <= 35; reg++) AppendVMovLiteral(&code, reg, 0x1000u + reg);
+  AppendVMovLiteral(&code, 11, 2u);
+  code.push_back(EncodeSMovB32(20, InlineU32(0)));
+
+  const auto loop = code.size();
+  // v30 = (s20 << 2) for loading initial[iter].
+  code.push_back(EncodeVop1(0x01, 30, 20));
+  code.push_back(EncodeVop2(0x1a, 30, InlineU32(2), 30));
+  AppendBufferLoadDword(&code, 10, 30);
+  // v10 = 3 * BFE(v10, v11, 2) -> [0, 9], stride 3.
+  AppendVop3(&code, 0x148u, 10, Vgpr(10), Vgpr(11), InlineU32(2u));
+  AppendVop3(&code, 0x169u, 10, InlineU32(3u), Vgpr(10));
+  code.push_back(EncodeVop1(0x02, 8, Vgpr(10))); // v_readfirstlane_b32 s8, v10
+  code.push_back(EncodeSMovB32(124, 8));          // s_mov_b32 m0, s8
+  // Distinct non-trivial value computed in loop: 0x7700 + s20.
+  code.push_back(EncodeVop1(0x01, 9, 20));
+  code.push_back(EncodeVop2(0x25, 9, 255u, 9)); // v_add_u32 v9, 0x7700, v9
+  code.push_back(0x00007700u);
+  code.push_back(EncodeVop1(0x42, 12, Vgpr(9)));  // v_movreld_b32 v12, v9
+  code.push_back(EncodeVop1(0x43, 34, Vgpr(12))); // v_movrels_b32 v34, v12
+  code.push_back(EncodeSop2(0x00, 20, 20, InlineU32(1))); // s_add_u32 s20, s20, 1
+  code.push_back(EncodeSopc(0x0a, 20, InlineU32(2)));     // s_cmp_lt_u32 s20, 2
+  code.push_back(EncodeSopp(0x05, static_cast<int16_t>(loop - code.size() - 1u)));
+
+  AppendStoreVgpr(&code, 34, 0);
+  AppendStoreVgpr(&code, 21, 1); // v12 + 9
+  AppendStoreVgpr(&code, 15, 2); // v12 + 3
+  AppendStoreVgpr(&code, 13, 3); // v12 + 1 (untouched)
+  AppendEnd(&code);
+
+  test.expected = {0x7701u, 0x7700u, 0x7701u, 0x100du};
+  test.opcodes = {O::V_MOV_B32,    O::BUFFER_LOAD_DWORD, O::V_BFE_U32,
+                  O::V_MUL_LO_U32, O::V_READFIRSTLANE_B32, O::S_MOV_B32,
+                  O::V_MOVRELD_B32, O::V_MOVRELS_B32, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.ir_counts = {{" = IEqual32 ", 4}};
+  return test;
+}
+
+// Guarded SelectU32 inside a Phi's incoming edge is eliminated when all consumers of the Phi
+// are guarded by an outer EXEC predicate that strictly dominates the Phi block.
+TestCase ExecGuardedSelectEliminatedAcrossInnerPhi() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  code.push_back(EncodeVop2(0x1a, 4, InlineU32(2), 0));
+  AppendBufferLoadDword(&code, 1, 4);
+  code.push_back(EncodeVop2(0x25, 5, InlineU32(16), 4));
+  AppendBufferLoadDword(&code, 2, 5);
+  AppendVMovLiteral(&code, 3, 0xdeadbeefu);
+
+  code.push_back(EncodeVopc(0xc5, InlineU32(0), 1));
+  code.push_back(EncodeSop1(0x24, 10, 106)); // s_and_saveexec_b64 s[10:11], vcc
+  const auto outer_branch = code.size();
+  code.push_back(0);
+  AppendVMovLiteral(&code, 3, 0x11111111u);
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 2));
+  code.push_back(EncodeSop1(0x24, 12, 106)); // s_and_saveexec_b64 s[12:13], vcc
+  const auto inner_branch = code.size();
+  code.push_back(0);
+  AppendVMovLiteral(&code, 3, 0x22222222u);
+  const auto inner_merge = code.size();
+  code[inner_branch] = EncodeSopp(0x08, static_cast<u32>(inner_merge - inner_branch - 1u));
+  code.push_back(EncodeSop1(0x04, 126, 12)); // s_mov_b64 exec, s[12:13]
+  code.push_back(EncodeVop2(0x25, 6, InlineU32(32), 4));
+  AppendBufferStoreDword(&code, 3, 6);
+  const auto outer_merge = code.size();
+  code[outer_branch] = EncodeSopp(0x08, static_cast<u32>(outer_merge - outer_branch - 1u));
+  code.push_back(EncodeSop1(0x04, 126, 10)); // s_mov_b64 exec, s[10:11]
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "ExecGuardedSelectEliminatedAcrossInnerPhi";
+  test.code = std::move(code);
+  test.initial = {1u, 1u, 0u, 1u,
+                  0u, 1u, 0u, 1u,
+                  0x55555555u, 0x66666666u, 0x77777777u, 0x88888888u};
+  test.expected = test.initial;
+  test.expected[8] = 0x22222222u;
+  test.expected[9] = 0x11111111u;
+  test.expected[11] = 0x11111111u;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::BUFFER_LOAD_DWORD,
+                  O::V_MOV_B32,     O::V_CMP_NE_U32, O::S_AND_SAVEEXEC_B64,
+                  O::S_CBRANCH_EXECZ, O::V_CMP_EQ_U32, O::S_MOV_B64,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.ir_counts = {{" = SelectU32 ", 0}};
+  test.compute_info.threads_num[0] = 4;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 32;
+  test.has_compute_info = true;
+  return test;
+}
+
+// Divergent wave32 if/else region without cross-lane or barrier ops lowers to per-lane
+// ScalarInstruction branches, eliminating OpGroupNonUniformAny and software Select/guard merges.
+TestCase LowerDivergentExecRegionWave32() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  code.push_back(EncodeVop2(0x1a, 4, InlineU32(2), 0)); // v4 = tid * 4
+  AppendBufferLoadDword(&code, 1, 4);                   // v1 = input[tid]
+  AppendVMovLiteral(&code, 3, 100u);                    // v3 = 100
+  code.push_back(EncodeVopc(0xc5, InlineU32(0), 1));    // v_cmp_ne_u32 vcc, 0, v1
+  code.push_back(EncodeSop1(0x24, 10, 106));            // s_and_saveexec_b64 s[10:11], vcc
+  const auto if_branch = code.size();
+  code.push_back(0);
+  // Active arm: v2 = input[tid + 4] + 10, store into output[tid + 8] = v2.
+  code.push_back(EncodeVop2(0x25, 5, InlineU32(16), 4));
+  AppendBufferLoadDword(&code, 2, 5);
+  code.push_back(EncodeVop2(0x25, 3, InlineU32(10), 2));
+  code.push_back(EncodeVop2(0x25, 6, InlineU32(32), 4));
+  AppendBufferStoreDword(&code, 3, 6);
+  const auto else_label = code.size();
+  code[if_branch] = EncodeSopp(0x08, static_cast<u32>(else_label - if_branch - 1u));
+  code.push_back(EncodeSop2(0x13, 126, 126, 10)); // s_xor_b64 exec, exec, s[10:11]
+  const auto else_branch = code.size();
+  code.push_back(0);
+  // Else arm: v3 = input[tid + 4] + 200.
+  code.push_back(EncodeVop2(0x25, 5, InlineU32(16), 4));
+  AppendBufferLoadDword(&code, 2, 5);
+  AppendVMovLiteral(&code, 7, 200u);
+  code.push_back(EncodeVop2(0x25, 3, Vgpr(7), 2));
+  const auto merge_label = code.size();
+  code[else_branch] = EncodeSopp(0x08, static_cast<u32>(merge_label - else_branch - 1u));
+  code.push_back(EncodeSop2(0x11, 126, 126, 10)); // s_or_b64 exec, exec, s[10:11]
+  code.push_back(EncodeVop2(0x25, 8, InlineU32(48), 4));
+  AppendBufferStoreDword(&code, 3, 8);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "LowerDivergentExecRegionWave32";
+  test.code = std::move(code);
+  test.initial = {
+      1u, 0u, 1u, 0u,     // branch selector
+      5u, 6u, 7u, 8u,     // secondary input
+      0u, 0u, 0u, 0u,     // slot 8..11: only written by active arm (lanes 0, 2)
+      0u, 0u, 0u, 0u,     // slot 12..15: merged result from both arms
+  };
+  test.expected = test.initial;
+  test.expected[8]  = 15u;
+  test.expected[10] = 17u;
+  test.expected[12] = 15u;
+  test.expected[13] = 206u;
+  test.expected[14] = 17u;
+  test.expected[15] = 208u;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::BUFFER_LOAD_DWORD,
+                  O::V_MOV_B32,     O::V_CMP_NE_U32, O::S_AND_SAVEEXEC_B64,
+                  O::S_CBRANCH_EXECZ, O::S_XOR_B64, O::S_OR_B64,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.ir_counts = {{" = SelectU32 ", 0}};
+  test.forbidden_spirv = {"OpGroupNonUniformAny"};
+  test.compute_info.threads_num[0] = 4;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 32;
   test.has_compute_info = true;
   return test;
 }
@@ -44660,7 +45608,8 @@ void CheckDynamicSampleOffsets(VulkanHarness &vulkan, u32 wave_size) {
   auto compiled = CompileCase(test, vulkan.SubgroupSize());
   spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
   std::string text;
-  const auto halves = wave_size > vulkan.SubgroupSize() ? 2u : 1u;
+  // No cross-lane ops or LDS: a wave64 on a 32-wide host runs one lane per invocation.
+  const auto halves = 1u;
   Require(test.name, "direct dynamic offset", tools.Disassemble(compiled.spirv, &text) &&
               CountText(text, "OpImageSampleExplicitLod") == halves &&
               CountText(text, "OpBitFieldSExtract %int") == 2u * halves,
@@ -46347,7 +47296,7 @@ void CheckIndirectBufferStore(VulkanHarness &vulkan) {
       if (layout != Layout::Shared && layout != Layout::IndexedNullChild && swapped) continue;
       // Repeated keys select two distinct logical buffers within one native allocation.
       // Keys below, between and above the live keys must not select either buffer.
-      compiled.resources.flattened_srt = {0u, 0u, 0u, 0u, 3u,
+      compiled.resources.flattened_srt = {0u, 0u, 0u, 0u, 5u, 3u,
                                          10u, swapped ? 0u : 1u,
                                          12u, swapped ? 1u : 0u,
                                          14u, swapped ? 0u : 1u};
@@ -46441,7 +47390,7 @@ void CheckIndirectBufferAtomic(VulkanHarness &vulkan) {
     CheckSpirvEmission(test, compiled.spirv);
 
     for (const bool swapped : {false, true}) {
-      compiled.resources.flattened_srt = {0u, 0u, 0u, 0u, 3u,
+      compiled.resources.flattened_srt = {0u, 0u, 0u, 0u, 5u, 3u,
                                          10u, swapped ? 0u : 1u,
                                          12u, swapped ? 1u : 0u,
                                          14u, swapped ? 0u : 1u};
@@ -48368,6 +49317,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
   CompiledShader compiled;
   compiled.program = std::move(program);
   constexpr std::array ordinals{0u, 1u, 2u, 3u, 4u, 5u, 2u, 0u};
+  compiled.resources.flattened_srt.push_back(1u);
   compiled.resources.flattened_srt.push_back(ordinals.size());
   compiled.resources.flattened_srt.insert(compiled.resources.flattened_srt.end(),
                                           ordinals.begin(), ordinals.end());
@@ -48418,7 +49368,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
     selected_resources = homogeneous ? std::vector<u32>{0u, 2u, 3u, 5u, 6u}
                                      : root.indirect_resources;
     if (homogeneous) test.name = "IndirectImageGatherHomogeneous";
-    compiled.resources.flattened_srt[6] = homogeneous ? 4u : ordinals[5];
+    compiled.resources.flattened_srt[7] = homogeneous ? 4u : ordinals[5];
     if (mixed_mips) {
       test.name = "IndirectImageGatherMixedMips";
       compiled.program.info.images[3].mip_mode = ImageMipMode::Dynamic;
@@ -48520,7 +49470,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
       test.initial.assign(wave_size, 0xdeadbeefu);
       test.expected.assign(wave_size, 0u);
       for (u32 lane = 0; lane < ordinals.size(); ++lane) {
-        const auto resource = selected_resources[compiled.resources.flattened_srt[1u + lane]];
+        const auto resource = selected_resources[compiled.resources.flattened_srt[2u + lane]];
         test.expected[lane] = std::bit_cast<u32>(float(resource +
             ((fetch && resource != 0u) || (mixed_mips && resource == 3u) ? 10u : 0u)));
       }
@@ -48837,6 +49787,7 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
     compiled.resources.flattened_srt.clear();
     if (mapped) {
       // Only the sampler needs a lookup buffer: reverse its keys to distinct sampler ordinals.
+      compiled.resources.flattened_srt.push_back(1u);
       compiled.resources.flattened_srt.push_back(static_cast<u32>(table.size()));
       for (size_t index = table.size(); index != 0; --index)
         compiled.resources.flattened_srt.push_back(static_cast<u32>(index - 1u));
@@ -51027,6 +51978,9 @@ std::vector<TestCase> MakeCases() {
   AddCase(Vop1MoveRelSourceRuntimeIndex);
   AddCase(Vop1MoveRelDestination);
   AddCase(Vop1MoveRelDestinationSkipsLaneSpill);
+  AddCase(Vop1MoveRelBoundedStridedLoop);
+  AddCase(ExecGuardedSelectEliminatedAcrossInnerPhi);
+  AddCase(LowerDivergentExecRegionWave32);
   AddCase(VectorFloatSpecialOps);
   AddCase(CubeIdCapturedNegationAndOutputScale);
   AddCase(MadMixF16LiteralHalfSourceUsesOpsel);
@@ -51760,7 +52714,8 @@ void CheckVertexFormatModules(VulkanHarness &vulkan) {
     input.resources[0].fields[3] = DstSel(4, 5, 6, 7) | BufferFormat(format) << 12u;
     input.resources_dst[0] = {.registers_num = 4, .attr_id = 0};
     const auto *module = PipelineCacheTestAccess::GetProgram(cache, params, input);
-    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}).pipeline};
+    return std::pair{module, cache.GetGraphicsPipeline(
+        scheduler.Current(), state, {}, nullptr, nullptr, /*required=*/true).pipeline};
   };
   const auto uint8 = draw(F::k8_8_8_8UInt);
   const auto uint16 = draw(F::k16_16_16_16UInt);
@@ -51808,6 +52763,55 @@ void CheckComputeQueueModules(VulkanHarness &vulkan) {
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   ExpectFatal(name, [&] { (void)compile(queue_read, true); });
 #endif
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
+void CheckSpeculativeComputePipelineReuse(VulkanHarness &vulkan) {
+  constexpr const char *name = "SpeculativeComputePipelineReuse";
+  const std::vector<u32> code{EncodeSopp(0x01)};
+  ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+      {.type = Prospero::ShaderBinaryType::kCs,
+       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+
+  HW::ComputeShaderInfo regs{};
+  regs.cs_regs.data_addr = reinterpret_cast<uint64_t>(code.data());
+  regs.cs_regs.num_thread_x = 1;
+  regs.cs_regs.num_thread_y = 1;
+  regs.cs_regs.num_thread_z = 1;
+  regs.cs_regs.wave_size = 64;
+
+  ScannedDispatch dispatch{};
+  dispatch.regs = regs;
+  dispatch.groups = {1, 1, 1};
+  dispatch.mode = Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_MASK
+      << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT;
+  dispatch.user_data_valid = 0xffffu;
+
+  PipelineCache cache(vulkan.RuntimeContext(), nullptr);
+  const auto *speculative = cache.PrecompileComputeProgram(dispatch, false);
+  Require(name, "speculative module", speculative != nullptr,
+          "a fully known direct dispatch was not precompiled");
+  Require(name, "speculative pipeline build",
+          PipelineCacheTestAccess::WaitForSpeculativeBuild(cache, speculative->id),
+          "the background compute pipeline build failed");
+  Require(name, "dispatch wave size", speculative->info.wave_size == 32,
+          "lookahead ignored the wave size encoded in the dispatch mode");
+
+  auto actual_regs = regs;
+  actual_regs.cs_regs.wave_size = Pm4::ComputeWaveSize(dispatch.mode);
+  auto input = MakeDirectComputeInputInfo(actual_regs.cs_regs, {1, 1, 1}, dispatch.mode, false);
+  const auto *actual = cache.GetComputeProgram(actual_regs, input);
+  Require(name, "module identity", actual != nullptr && actual->id == speculative->id,
+          "lookahead and live dispatch selected different compute modules");
+  auto &pipeline = cache.GetComputePipeline(input);
+  Require(name, "pipeline reuse", pipeline.pipeline != nullptr && !pipeline.unoptimized,
+          "the live dispatch rebuilt an unoptimized pipeline instead of reusing lookahead");
+  const auto compiled_before_repeat = PipelineCacheTestAccess::Compiled(cache);
+  Require(name, "cached program guard", cache.PrecompileComputeProgram(dispatch, false) == nullptr,
+          "lookahead revisited a program already owned by the live cache");
+  Require(name, "cached program stable",
+          PipelineCacheTestAccess::Compiled(cache) == compiled_before_repeat,
+          "lookahead recompiled a previously cached program");
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
@@ -51954,8 +52958,9 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     u32 output = 0;
     bool operator==(const Session &) const = default;
   };
-  // Dispatches the compute program and creates the graphics pipeline.
-  const auto run = [&] {
+  // Dispatches the compute program and creates the graphics pipeline. After a background
+  // rebuild, that pipeline must be there without the lookup building it.
+  const auto run = [&](bool rebuild = false) {
     std::memset(mapped, 0, allocation_size);
     RenderContext context(vulkan.RuntimeContext(), store);
     auto &pipelines = context.GetPipelineCache();
@@ -51983,9 +52988,18 @@ void CheckShaderStore(VulkanHarness &vulkan) {
       context.MapMemory(base, allocation_size);
       processor.DispatchDirect(1, 1, 1, 0x41u);
       auto &scheduler = context.GetCommandScheduler();
+      // The dispatch above took its own recipe. The program lookup adopts the others, and
+      // completes the store, only if the workers are done by then.
+      Require(name, "rebuild workers", PipelineCacheTestAccess::WaitForRecipeWorkers(pipelines),
+              "the background rebuild did not finish");
       DrawRenderState state{.topology = vk::PrimitiveTopology::eTriangleList};
       pipelines.GetGraphicsPrograms(scheduler.Current(), state);
-      (void)pipelines.GetGraphicsPipeline(scheduler.Current(), state, {});
+      Require(name, "vertex program", state.vertex_info[0].stage.module != nullptr,
+              "the vertex program was not ready");
+      const auto &pipeline = pipelines.GetGraphicsPipeline(
+          scheduler.Current(), state, {}, nullptr, nullptr, /*required=*/!rebuild);
+      Require(name, "graphics pipeline", pipeline.pipeline != nullptr,
+              "the graphics pipeline was not ready");
       context.GetBufferCache().ReadMemory(base, sizeof(u32));
       (void)LibKernel::Memory::TryReadBacking(base, &session.output, sizeof(u32));
       context.UnmapMemory(base, allocation_size);
@@ -51997,8 +53011,8 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     session.pipelines = PipelineCacheTestAccess::Pipelines(pipelines);
     return session;
   };
-  const auto flip = [&](uint64_t offset) {
-    Common::File file(store, Common::File::Mode::ReadWrite);
+  const auto flip_file = [](const std::filesystem::path &path, uint64_t offset) {
+    Common::File file(path, Common::File::Mode::ReadWrite);
     uint8_t byte = 0;
     file.Seek(offset);
     file.Read(&byte, 1);
@@ -52006,6 +53020,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     file.Seek(offset);
     file.Write(&byte, 1);
   };
+  const auto flip = [&](uint64_t offset) { flip_file(store, offset); };
 
   const auto cold = run();
   const auto size = std::filesystem::file_size(store);
@@ -52017,8 +53032,42 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   auto warm = cold;
   warm.prewarmed = cold.pipelines;
   warm.compiled = {};
+  // Without driver caches, a start leaves the kinds with async builds to the workers.
+  {
+    RenderContext context(vulkan.RuntimeContext());
+    const auto deferred = PipelineCacheTestAccess::DefersBuilds(context.GetPipelineCache());
+    for (size_t i = 0; i < deferred.size(); i++)
+      if (deferred[i]) warm.prewarmed[i] = 0;
+  }
   Require(name, "warm restart", run() == warm && std::filesystem::file_size(store) == size,
           "a restart compiled a module, created a pipeline late or rewrote the store");
+  // With async builds, a start creates only what needs no compile. Without driver caches that is
+  // nothing. With empty ones the driver may still have a pipeline in a cache of its own. The
+  // workers build the rest, and nothing is stored again.
+  {
+    using Counts = std::array<size_t, 2>;
+    const auto driver_cache = store.parent_path() / "TEST00001.bin";
+    const auto start = [&](const std::filesystem::path &path) {
+      RenderContext context(vulkan.RuntimeContext());
+      auto &cache = context.GetPipelineCache();
+      PipelineCacheTestAccess::WarmUp(cache, store, path);
+      const Counts loaded = PipelineCacheTestAccess::Pipelines(cache);
+      Require(name, "deferred builds", PipelineCacheTestAccess::WaitForRecipeWorkers(cache),
+              "the background builds did not finish");
+      PipelineCacheTestAccess::AdoptRecipeWarmup(cache);
+      Require(name, "deferred pipelines",
+              PipelineCacheTestAccess::Pipelines(cache) == cold.pipelines,
+              "a pipeline the start did not create was never built");
+      return loaded;
+    };
+    Require(name, "no driver caches", start({}) == Counts{},
+            "a start compiled a pipeline");
+    (void)start(driver_cache);
+    Require(name, "filled driver caches", start(driver_cache) == cold.pipelines,
+            "a start did not create the pipelines the driver caches had");
+    Require(name, "store after deferred builds", std::filesystem::file_size(store) == size,
+            "the store changed although it had everything");
+  }
   std::filesystem::resize_file(store, size + 3);
   Require(name, "torn tail", run() == warm && std::filesystem::file_size(store) == size,
           "a torn last record was kept");
@@ -52037,6 +53086,28 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   Require(name, "damaged record",
           run() == lost_pipeline && std::filesystem::file_size(store) == size,
           "a damaged record was loaded or not replaced");
+  // A store from another recompiler build is rebuilt in the background from the recipes, which
+  // keep each module's inputs across builds: the run takes its modules and pipelines as they
+  // finish, so none are there at start-up, and it compiles nothing itself.
+  const auto recipes = std::filesystem::path(store).replace_extension(".recipes");
+  Require(name, "recipes", std::filesystem::exists(recipes) && std::filesystem::file_size(recipes) > 0,
+          "compiled modules left no recipes");
+  const auto recipes_size = std::filesystem::file_size(recipes);
+  flip(0);
+  auto rebuilt = warm;
+  rebuilt.prewarmed = {};
+  Require(name, "rebuilt store",
+          run(true) == rebuilt && std::filesystem::file_size(store) == size &&
+              std::filesystem::file_size(recipes) == recipes_size,
+          "a stale store was not rebuilt from the recipes during the run, or the recipes grew");
+  Require(name, "rebuilt store reused", run() == warm && std::filesystem::file_size(store) == size,
+          "the rebuilt store was not reused by the next start");
+  // Recipes from another recipe format are dropped; without them a stale store starts over.
+  flip_file(recipes, 0);
+  flip(0);
+  Require(name, "stale recipes", run() == cold && std::filesystem::file_size(store) == size,
+          "recipes of another format rebuilt a store");
+  std::filesystem::remove(recipes);
   flip(0);
   Require(name, "stale store", run() == cold && std::filesystem::file_size(store) == size,
           "a store with another header was reused instead of started over");
@@ -55066,7 +56137,7 @@ void CheckImageSamplerSpecialization() {
                 MaterializeResources(plan, runtime, snapshot, specialization) &&
                 snapshot.images.size() == count + 1u,
             "GPU-selected material descriptors did not expand beyond native root capacity");
-    const auto offset = specialization.images[0].indirect_mapping_offset;
+    const auto offset = snapshot.flattened_srt[specialization.images[0].indirect_mapping_offset];
     const auto ordinal = [&](u32 byte_offset) {
       const auto word = byte_offset >> 2u;
       return word < snapshot.flattened_srt[offset]
@@ -58807,6 +59878,16 @@ int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  // Each case checks single dispatches and draws, which the title's default skips while their
+  // pipelines build. Set these to 1 to run the cases with background builds.
+  for (const char *name : {"KYTY_ASYNC_COMPUTE", "KYTY_ASYNC_GRAPHICS"}) {
+    if (std::getenv(name) != nullptr) continue;
+#ifdef _WIN32
+    _putenv_s(name, "0");
+#else
+    setenv(name, "0", 1);
+#endif
+  }
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
   CheckSparseIndirectGroupMasks();
@@ -58890,6 +59971,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--program-id-only") == 0) {
     VulkanHarness vulkan;
     CheckStableProgramIds(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--compute-lookahead-only") == 0) {
+    VulkanHarness vulkan;
+    CheckSpeculativeComputePipelineReuse(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
@@ -59509,6 +60595,8 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--descriptor-heap-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckDescriptorHeapLargeSet();
+    vulkan.CheckDescriptorHeapSetReuse();
+    vulkan.CheckDescriptorHeapLargeSetRewrite();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--robust-buffer-only") == 0) {
@@ -59982,6 +61070,11 @@ int main(int argc, char **argv) {
     CheckDepthTargetFootprints();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--kept-table-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckKeptTable();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
@@ -60247,6 +61340,8 @@ int main(int argc, char **argv) {
   vulkan.CheckHostImageAllocation();
   vulkan.CheckVideoOutHdr10ToSdr();
   vulkan.CheckDescriptorHeapLargeSet();
+  vulkan.CheckDescriptorHeapSetReuse();
+  vulkan.CheckDescriptorHeapLargeSetRewrite();
   vulkan.CheckGpuMappedRangeLifecycle();
   vulkan.CheckStreamBufferRing();
   vulkan.CheckStreamCopyWindow();
@@ -60257,6 +61352,7 @@ int main(int argc, char **argv) {
   CheckTessellationWaveSizes(vulkan);
   CheckStableProgramIds(vulkan);
   CheckComputeQueueModules(vulkan);
+  CheckSpeculativeComputePipelineReuse(vulkan);
   CheckGraphicsSpecializationFatal(vulkan);
   CheckGraphicsPushDataModules(vulkan);
   CheckVertexFormatModules(vulkan);
@@ -60265,6 +61361,7 @@ int main(int argc, char **argv) {
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckUnmappedBufferDescriptor();
+  vulkan.CheckKeptTable();
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();

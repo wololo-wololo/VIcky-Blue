@@ -196,9 +196,11 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		return observed_fingerprint == linked.fingerprint && std::ranges::equal(expected, linked.observed_function);
 	};
 	if (source.linked && matches(*source.linked)) return source.linked->decoded;
-	for (auto& variant: source.linked_variants) {
-		if (variant.get() == source.linked || !matches(*variant)) continue;
-		source.linked = variant.get();
+	// The linked variant is the latest used and always last; the first one is dropped when full.
+	for (auto it = source.linked_variants.begin(); it != source.linked_variants.end(); ++it) {
+		if (it->get() == source.linked || !matches(**it)) continue;
+		source.linked = it->get();
+		std::rotate(it, it + 1, source.linked_variants.end());
 		++source.revision;
 		return source.linked->decoded;
 	}

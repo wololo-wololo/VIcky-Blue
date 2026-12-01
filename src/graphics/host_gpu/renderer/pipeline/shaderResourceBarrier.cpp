@@ -5,6 +5,7 @@
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace Libs::Graphics {
@@ -90,6 +91,25 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 		has_writes |= descriptor.Base48() != 0 && descriptor.NumRecords() != 0;
 	}
 	return has_writes;
+}
+
+uint32_t GetSkipBlockers(const ShaderStageRuntime& runtime) {
+	static const bool skip_dma_heap = [] {
+		const char* text = std::getenv("KYTY_SKIP_DMA_HEAP");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	const auto& info     = runtime.module->info.info;
+	uint32_t    blockers = info.uses_gds ? SkipBlocker::Gds : 0u;
+	if (!skip_dma_heap && info.uses_dma) blockers |= SkipBlocker::Dma;
+	if (!skip_dma_heap && info.uses_image_heap) blockers |= SkipBlocker::ImageHeap;
+	if (HasShaderBufferWrites(runtime)) blockers |= SkipBlocker::BufferWrites;
+	for (const auto& image: info.images) {
+		if (image.atomic || image.atomic64) blockers |= SkipBlocker::ImageAtomics;
+		if (image.written && image.numeric_class != Prospero::TextureNumericClass::Float) {
+			blockers |= SkipBlocker::IntegerImageWrites;
+		}
+	}
+	return blockers;
 }
 
 void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {

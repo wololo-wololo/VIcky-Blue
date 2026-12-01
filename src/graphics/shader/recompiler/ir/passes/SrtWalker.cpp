@@ -11,7 +11,10 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -168,7 +171,7 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
 }
 
-thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
+thread_local const Xbyak::CodeArray* t_running_walker = nullptr;
 
 class RuntimeValidator {
 public:
@@ -176,9 +179,268 @@ public:
 	                          bool wave_uniform = false)
 	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform) {}
 
-	bool Run(Value value) { return Validate(value); }
+	// Later runs reuse results that do not depend on the path to the value, so the program must
+	// not change between runs. Accepted values that cannot reach a cycle are visited once per
+	// mode and EXEC mask. From the second run on, integer dependencies are classified, cycles
+	// included, and accepted or rejected ones only once. Those that stay unknown, which reach an
+	// unsettled SRT read or an alias that is not followed, and uniform values that can reach a
+	// cycle, may still be visited many times. A single run can stop at its first rejection, so it
+	// does not classify.
+	bool Run(Value value) {
+		m_classify = m_has_run && m_type != RuntimeValueType::Any;
+		m_has_run  = true;
+		RetryUnknownDependencies();
+		// Clearing an empty set can still cost its bucket count.
+		if (!m_validated_dependencies.empty()) m_validated_dependencies.clear();
+		if (!m_validated_uniform.empty()) m_validated_uniform.clear();
+		return Validate(value);
+	}
 
 private:
+	struct MaskedValue {
+		const Inst* inst = nullptr;
+		Value       mask;
+
+		bool operator==(const MaskedValue& other) const {
+			return inst == other.inst && mask == other.mask;
+		}
+	};
+	struct MaskedValueHash {
+		size_t operator()(const MaskedValue& key) const {
+			// Immediate masks share a hash. There are only two of them.
+			const auto mask = std::hash<const Inst*> {}(key.mask.TryInstruction());
+			return std::hash<const Inst*> {}(key.inst) ^
+			       static_cast<size_t>(mask * 0x9e3779b97f4a7c15ull);
+		}
+	};
+
+	// Whether a cycle can be reached over the edges that Validate may follow. In a depth-first
+	// search, the first value of a cycle to finish has a successor on that cycle still open, and
+	// the mark then spreads to every value that reaches it. O(values + edges) over all calls.
+	// Without a type to check, only a lane read's value is followed, not its mask.
+	bool ReachesCycle(const Inst* root) {
+		enum : uint8_t { Open, Acyclic, Cyclic };
+		if (const auto found = m_cycles.find(root); found != m_cycles.end()) {
+			return found->second == Cyclic;
+		}
+		struct Frame {
+			const Inst* inst   = nullptr;
+			size_t      edge   = 0;
+			bool        cyclic = false;
+		};
+		std::vector<Frame> stack {Frame {root}};
+		m_cycles.emplace(root, Open);
+		while (true) {
+			auto& frame = stack.back();
+			if (frame.edge <= frame.inst->NumArgs()) {
+				const auto edge = frame.edge++;
+				if (m_type == RuntimeValueType::Any && edge == 1u &&
+				    frame.inst->GetOpcode() == ValueOpcode::ReadFirstLane) {
+					continue;
+				}
+				const auto  next = edge < frame.inst->NumArgs() ? frame.inst->Arg(edge)
+				                                                : SrtValue(*frame.inst);
+				const auto* inst = next.Resolve().TryInstruction();
+				if (inst == nullptr) continue;
+				const auto [found, inserted] = m_cycles.emplace(inst, Open);
+				if (inserted) {
+					stack.push_back(Frame {inst});
+				} else if (found->second != Acyclic) {
+					frame.cyclic = true;
+				}
+				continue;
+			}
+			const bool cyclic    = frame.cyclic;
+			m_cycles[frame.inst] = cyclic ? Cyclic : Acyclic;
+			stack.pop_back();
+			if (stack.empty()) return cyclic;
+			stack.back().cyclic |= cyclic;
+		}
+	}
+
+	// The flat buffer value that Validate follows from a ReadConst, or an empty value.
+	Value SrtValue(const Inst& inst) const {
+		if (m_type != RuntimeValueType::Integer || inst.GetOpcode() != ValueOpcode::ReadConst ||
+		    inst.NumArgs() != 2) {
+			return {};
+		}
+		const auto slot = inst.Arg(1).Resolve();
+		return slot.IsImmediate() && slot.GetType() == Type::U32 &&
+		               slot.U32() < m_program.srt_reads.size()
+		           ? m_program.srt_reads[slot.U32()].value
+		           : Value {};
+	}
+
+	// Host floating-point evaluation does not model shader rounding/denormal modes.
+	bool RejectsType(Value value) const {
+		return m_type != RuntimeValueType::Any &&
+		       TypesOverlap(value.GetType(), Type::F16 | Type::F32 | Type::F32x2);
+	}
+
+	// Whether an opcode, or a malformed ReadConst, is rejected in both modes.
+	bool RejectsInst(const Inst& inst) const {
+		const auto op = inst.GetOpcode();
+		if ((m_type == RuntimeValueType::ImmutableInteger &&
+		     AddressOpcodeInfoOf(op).access != AddressAccess::None) ||
+		    ((m_type == RuntimeValueType::ImmutableInteger ||
+		      m_type == RuntimeValueType::StorageImmutableInteger) &&
+		     (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
+		      ImageOpcodeInfoOf(op).access != ImageAccess::None ||
+		      SharedAccessOf(op) != SharedAccess::None))) {
+			return true;
+		}
+		if (op != ValueOpcode::ReadConst) return false;
+		if (inst.NumArgs() != 2) return true;
+		const auto  slot     = inst.Arg(1).Resolve();
+		const auto* resource = inst.Arg(0).Resolve().TryInstruction();
+		return resource == nullptr || resource->GetOpcode() != ValueOpcode::GetSrtResource ||
+		       !slot.IsImmediate() || slot.GetType() != Type::U32 ||
+		       slot.U32() >= m_program.srt_reads.size();
+	}
+
+	// SRT values are read outside any EXEC mask.
+	bool ValidateSrtValue(Value value) {
+		const auto active_mask = m_active_mask;
+		m_active_mask          = {};
+		const bool valid       = Validate(value);
+		m_active_mask          = active_mask;
+		return valid;
+	}
+
+	// In order of precedence: a value takes the highest state among itself and its operands.
+	enum class DependencyState : uint8_t { Accepted, Unknown, Rejected };
+
+	// Value::Resolve recurses once per alias. Classification reaches values that a run may never
+	// visit, so it follows a fixed number of aliases without recursion. False if there are more,
+	// if one has no operand, or if the value is a null instruction.
+	static bool ResolveAliases(Value& value) {
+		for (uint32_t aliases = 0; !value.IsImmediate(); aliases++) {
+			const auto* inst = value.TryInstruction();
+			if (inst == nullptr) return false;
+			if (inst->GetOpcode() != ValueOpcode::Identity) return true;
+			if (aliases == 16u || inst->NumArgs() == 0) return false;
+			value = inst->Arg(0);
+		}
+		return true;
+	}
+
+	// The state of an instruction without its operands. An SRT value is only visited when a run
+	// needs it, as a run may be rejected before it gets there. Once its uniform result is settled,
+	// every visit returns that result, whatever the path.
+	DependencyState LocalDependencyState(const Inst& inst) {
+		if (inst.GetOpcode() == ValueOpcode::ReadConst) {
+			for (size_t index = 0; index < inst.NumArgs(); index++) {
+				auto arg = inst.Arg(index);
+				if (!ResolveAliases(arg)) return DependencyState::Unknown;
+			}
+		}
+		if (RejectsInst(inst)) return DependencyState::Rejected;
+		if (inst.GetOpcode() != ValueOpcode::ReadConst) return DependencyState::Accepted;
+		auto value = m_program.srt_reads[inst.Arg(1).Resolve().U32()].value;
+		if (!ResolveAliases(value)) return DependencyState::Unknown;
+		const auto* read = value.TryInstruction();
+		bool        valid = false;
+		if (read == nullptr) {
+			valid = Validate(value); // Nothing to visit.
+		} else if (!RejectsType(value)) {
+			const auto found = m_settled_uniform.find(read);
+			if (found == m_settled_uniform.end()) return DependencyState::Unknown;
+			valid = found->second;
+		}
+		return valid ? DependencyState::Accepted : DependencyState::Rejected;
+	}
+
+	// Unknown dependencies can become known once more uniform results are settled. They are only
+	// classified again after at least as many visits to Unknown values as they have edges, so
+	// this adds at most a constant factor to those visits. Unknown values that are no longer
+	// needed can delay it. States do not change during a run.
+	void RetryUnknownDependencies() {
+		if (m_unknown_visits < m_unknown_edges || m_unknown_dependencies.empty() ||
+		    m_settled_uniform.size() == m_unknown_settled) {
+			return;
+		}
+		for (const auto* inst: m_unknown_dependencies) m_dependency_states.erase(inst);
+		m_unknown_dependencies.clear();
+		m_unknown_edges   = 0;
+		m_unknown_visits  = 0;
+		m_unknown_settled = m_settled_uniform.size();
+	}
+
+	// What needing a value as a dependency means for the whole run, for integer types. An accepted
+	// run has accepted every operand of each value it visited, in one of the modes, and both modes
+	// reject what RejectsType and RejectsInst reject. So a run that needs a Rejected value is
+	// rejected, although a single visit that meets a value being visited may accept it. An
+	// Accepted value is accepted on every path. Only operands are followed and no instruction is
+	// visited by Validate here, so apart from retries this takes expected O(values + edges) over
+	// all calls.
+	DependencyState ClassifyDependencies(const Inst* root) {
+		if (const auto found = m_dependency_states.find(root); found != m_dependency_states.end()) {
+			return found->second;
+		}
+		std::vector<const Inst*>                  insts {root};
+		std::unordered_map<const Inst*, uint32_t> indices {{root, 0u}};
+		std::vector<DependencyState>              states;
+		std::vector<std::pair<uint32_t, uint32_t>> edges; // Operand, user.
+		for (uint32_t user = 0; user < insts.size(); user++) {
+			const auto& inst  = *insts[user];
+			auto        state = LocalDependencyState(inst);
+			// The other operands cannot change a rejection.
+			for (size_t index = 0;
+			     index < inst.NumArgs() && state != DependencyState::Rejected; index++) {
+				auto arg = inst.Arg(index);
+				if (!ResolveAliases(arg)) {
+					state = std::max(state, DependencyState::Unknown);
+					continue;
+				}
+				if (RejectsType(arg)) {
+					state = DependencyState::Rejected;
+					continue;
+				}
+				const auto* operand = arg.TryInstruction();
+				if (operand == nullptr) continue;
+				if (const auto found = m_dependency_states.find(operand);
+				    found != m_dependency_states.end()) {
+					state = std::max(state, found->second);
+					continue;
+				}
+				const auto [found, inserted] =
+				    indices.try_emplace(operand, static_cast<uint32_t>(insts.size()));
+				if (inserted) insts.push_back(operand);
+				edges.emplace_back(found->second, user);
+			}
+			states.push_back(state);
+		}
+		// The users of each value, as one array with a start per value.
+		std::vector<size_t> starts(insts.size() + 1u);
+		for (const auto& [operand, user]: edges) starts[operand + 1u]++;
+		for (size_t index = 1; index < starts.size(); index++) starts[index] += starts[index - 1u];
+		std::vector<uint32_t> users(edges.size());
+		auto                  next = starts;
+		for (const auto& [operand, user]: edges) users[next[operand]++] = user;
+		for (const auto state: {DependencyState::Rejected, DependencyState::Unknown}) {
+			std::vector<uint32_t> pending;
+			for (uint32_t index = 0; index < states.size(); index++) {
+				if (states[index] == state) pending.push_back(index);
+			}
+			while (!pending.empty()) {
+				const auto operand = pending.back();
+				pending.pop_back();
+				for (auto at = starts[operand]; at < starts[operand + 1u]; at++) {
+					if (states[users[at]] >= state) continue;
+					states[users[at]] = state;
+					pending.push_back(users[at]);
+				}
+			}
+		}
+		for (size_t index = 0; index < insts.size(); index++) {
+			m_dependency_states.emplace(insts[index], states[index]);
+			if (states[index] != DependencyState::Unknown) continue;
+			m_unknown_dependencies.push_back(insts[index]);
+			m_unknown_edges += 1u + insts[index]->NumArgs();
+		}
+		return states.front();
+	}
+
 	bool ValidateArguments(const Inst& inst, bool require_uniform) {
 		for (size_t index = 0; index < inst.NumArgs(); index++) {
 			if (!Validate(inst.Arg(index), require_uniform)) return false;
@@ -188,11 +450,7 @@ private:
 
 	bool Validate(Value value, bool require_uniform = true) {
 		value = value.Resolve();
-		// Host floating-point evaluation does not model shader rounding/denormal modes.
-		if (m_type != RuntimeValueType::Any &&
-		    TypesOverlap(value.GetType(), Type::F16 | Type::F32 | Type::F32x2)) {
-			return false;
-		}
+		if (RejectsType(value)) return false;
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) {
 			if (!require_uniform) return true;
@@ -207,47 +465,58 @@ private:
 			}
 		}
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
+		if (!require_uniform && m_classify) {
+			const auto state = ClassifyDependencies(inst);
+			if (state != DependencyState::Unknown) return state == DependencyState::Accepted;
+			m_unknown_visits++;
+		}
 		auto& validated = require_uniform ? m_validated_uniform : m_validated_dependencies;
 		const bool cacheable = !require_uniform || m_active_mask.IsEmpty();
-		if (cacheable && validated.contains(inst)) return true;
+		auto& settled = require_uniform ? m_settled_uniform : m_settled_dependencies;
+		if (cacheable) {
+			if (const auto found = settled.find(inst); found != settled.end()) return found->second;
+			if (validated.contains(inst)) {
+				// This run's proof may rest on a value that is still being visited.
+				++m_path_results;
+				return true;
+			}
+		} else if (const auto found = m_settled_masked.find({inst, m_active_mask});
+		           found != m_settled_masked.end()) {
+			return found->second;
+		}
 		if (!m_visiting.insert(inst).second) {
+			++m_path_results;
 			return !require_uniform;
 		}
-		const auto lane_reads = m_lane_reads;
+		const auto lane_reads   = m_lane_reads;
+		const auto path_results = m_path_results;
 		const auto finish = [&](bool valid) {
 			m_visiting.erase(inst);
+			if (cacheable && path_results == m_path_results && lane_reads == m_lane_reads) {
+				settled.emplace(inst, valid);
+				return valid;
+			}
+			// Without a cycle, nothing here can depend on the values being visited. The mask is
+			// the one at entry again. A rejection ends the run, so it is not worth a search.
+			if (valid && !ReachesCycle(inst)) {
+				if (cacheable) {
+					settled.emplace(inst, valid);
+				} else {
+					m_settled_masked.emplace(MaskedValue {inst, m_active_mask}, valid);
+				}
+				return valid;
+			}
 			// A lane read can skip a cyclic operand under its own EXEC mask. Only
 			// reuse uniform proofs which traversed the whole unmasked expression.
 			if (valid && cacheable && (!require_uniform || lane_reads == m_lane_reads))
 				validated.insert(inst);
 			return valid;
 		};
+		if (RejectsInst(*inst)) return finish(false);
 		const auto op = inst->GetOpcode();
-		if ((m_type == RuntimeValueType::ImmutableInteger &&
-		     AddressOpcodeInfoOf(op).access != AddressAccess::None) ||
-		    ((m_type == RuntimeValueType::ImmutableInteger ||
-		      m_type == RuntimeValueType::StorageImmutableInteger) &&
-		     (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
-		      ImageOpcodeInfoOf(op).access != ImageAccess::None ||
-		      SharedAccessOf(op) != SharedAccess::None))) {
+		if (op == ValueOpcode::ReadConst && m_type != RuntimeValueType::Any &&
+		    !ValidateSrtValue(m_program.srt_reads[inst->Arg(1).Resolve().U32()].value)) {
 			return finish(false);
-		}
-		if (op == ValueOpcode::ReadConst) {
-			const auto slot = inst->NumArgs() == 2 ? inst->Arg(1).Resolve() : Value {};
-			if (inst->NumArgs() != 2 || inst->Arg(0).Resolve().TryInstruction() == nullptr ||
-			    inst->Arg(0).Resolve().TryInstruction()->GetOpcode() !=
-			        ValueOpcode::GetSrtResource ||
-			    !slot.IsImmediate() || slot.GetType() != Type::U32 ||
-			    slot.U32() >= m_program.srt_reads.size()) {
-				return finish(false);
-			}
-			if (m_type != RuntimeValueType::Any) {
-				const auto active_mask = m_active_mask;
-				m_active_mask          = {};
-				const bool valid       = Validate(m_program.srt_reads[slot.U32()].value);
-				m_active_mask          = active_mask;
-				if (!valid) return finish(false);
-			}
 		}
 		if (!require_uniform) return finish(ValidateArguments(*inst, false));
 		if (!m_active_mask.IsEmpty() && IsRuntimeSelect(op) && inst->NumArgs() == 3 &&
@@ -367,7 +636,19 @@ private:
 	std::unordered_set<const Inst*> m_visiting;
 	std::unordered_set<const Inst*> m_validated_dependencies;
 	std::unordered_set<const Inst*> m_validated_uniform;
-	size_t                          m_lane_reads = 0;
+	std::unordered_map<const Inst*, bool> m_settled_dependencies;
+	std::unordered_map<const Inst*, bool> m_settled_uniform;
+	std::unordered_map<MaskedValue, bool, MaskedValueHash> m_settled_masked; // Uniform mode.
+	std::unordered_map<const Inst*, uint8_t> m_cycles; // ReachesCycle's states.
+	std::unordered_map<const Inst*, DependencyState> m_dependency_states;
+	std::vector<const Inst*> m_unknown_dependencies; // The Unknown ones in m_dependency_states.
+	size_t m_unknown_edges   = 0; // The cost of classifying them again.
+	size_t m_unknown_visits  = 0; // Visits to them since they were last retried.
+	size_t m_unknown_settled = 0; // The settled uniform results at that time.
+	bool m_has_run  = false;
+	bool m_classify = false;
+	size_t                          m_lane_reads   = 0;
+	size_t                          m_path_results = 0; // Results that depend on the path taken.
 };
 
 // Emits one x86 function per plan. Each value, per EXEC-mask context, is a memoized thunk with a
@@ -1449,14 +1730,45 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures, 0u);
 	m_plan.srt_user_data = m_user_data;
 	c.readyRE();
-	EXIT_IF(Xbyak::GetError() != 0);
 }
 
 } // namespace
 
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
-	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
-	WalkerCompiler(plan, *plan.srt_code).Compile(values);
+	// Without exceptions, xbyak keeps writing past a code buffer that it could not grow.
+	struct Allocator final: Xbyak::MmapAllocator {
+		uint8_t* alloc(size_t size) override {
+			auto* result = Xbyak::MmapAllocator::alloc(size);
+#ifdef XBYAK_NO_EXCEPTION
+			if (result == nullptr) EXIT("could not allocate %zu bytes for an SRT walker\n", size);
+#endif
+			return result;
+		}
+	} allocator;
+	// A generator keeps its jump fixups and unused space until it is destroyed, so a plan keeps only
+	// a copy of the code. The code can be copied once its labels are resolved: it only jumps and
+	// calls within itself, with relative offsets, and has no RIP-relative data.
+	// Compiling changes the scratch layout, so the old walker must not outlive it. Xbyak keeps a
+	// thread's first error until it is cleared. These checks must also run in final builds.
+	const auto check = [](bool ok) {
+		if (!ok || Xbyak::GetError() != 0) {
+			EXIT("could not compile an SRT walker: xbyak error %d\n", static_cast<int>(Xbyak::GetError()));
+		}
+	};
+	plan.srt_code.reset();
+	Xbyak::ClearError();
+	Xbyak::CodeGenerator generator(4096, Xbyak::AutoGrow, &allocator);
+	check(true);
+	WalkerCompiler(plan, generator).Compile(values);
+	check(true);
+	// Protection covers whole pages, which the copy must not share with other allocations.
+	const size_t page = Xbyak::inner::getPageSize();
+	const size_t size = (generator.getSize() + page - 1u) / page * page;
+	auto code = std::make_unique<Xbyak::CodeArray>(size, Xbyak::DontSetProtectRWE);
+	check(true);
+	code->db(generator.getCode(), generator.getSize());
+	check(code->setProtectModeRE(false));
+	plan.srt_code = std::move(code);
 }
 
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
@@ -1518,6 +1830,19 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image) {
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type) {
 	return RuntimeValidator(program, type).Run(value);
+}
+
+struct RuntimeValueValidator::Impl {
+	RuntimeValidator validator;
+};
+
+RuntimeValueValidator::RuntimeValueValidator(const ResourcePlan& program, RuntimeValueType type)
+    : m_impl(std::make_unique<Impl>(Impl {RuntimeValidator(program, type)})) {}
+
+RuntimeValueValidator::~RuntimeValueValidator() = default;
+
+bool RuntimeValueValidator::Validate(Value value) {
+	return m_impl->validator.Run(value);
 }
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {

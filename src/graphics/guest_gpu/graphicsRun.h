@@ -59,6 +59,7 @@ private:
 		std::span<const uint32_t> commands;
 		Pm4Execution              execution;
 		bool                      blocked         = false;
+		bool                      lookahead_scanned = false;
 		uint64_t                  flip_request_id = 0;
 	};
 

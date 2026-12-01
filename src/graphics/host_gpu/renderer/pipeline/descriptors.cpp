@@ -108,6 +108,20 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 	       type == Prospero::ImageType::kColor2DMsaaArray;
 }
 
+// The aligned descriptor of `size` bytes at `offset`, which start at byte `buffer_offset` in it.
+static vk::DescriptorBufferInfo StorageBufferInfo(const GraphicContext& graphics, vk::Buffer buffer,
+                                                  uint64_t offset, uint64_t size,
+                                                  uint32_t& buffer_offset) {
+	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	const auto aligned_offset = Common::AlignDown(offset, graphics.StorageMinAlignment());
+	const auto adjustment     = offset - aligned_offset;
+	if (size > max_range || adjustment >= 256 || size > max_range - adjustment) {
+		EXIT("storage buffer offset adjustment is unsupported\n");
+	}
+	buffer_offset = static_cast<uint32_t>(adjustment);
+	return {buffer, aligned_offset, size + adjustment};
+}
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset) {
@@ -118,22 +132,14 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		// Null descriptors read zero and drop writes, with or without shader bounds checks.
 		return {nullptr, 0, vk::WholeSize};
 	}
-	const auto& graphics  = context.GetGraphics();
-	const auto  alignment = graphics.StorageMinAlignment();
+	const auto& graphics = context.GetGraphics();
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
 	    address, size, resource.written,
 	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id);
-	const auto aligned_offset = Common::AlignDown(offset, alignment);
-	const auto adjustment     = offset - aligned_offset;
-	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
-	if (adjustment >= 256 || size > max_range - adjustment) {
-		EXIT("storage buffer offset adjustment is unsupported\n");
-	}
-	buffer_offset = static_cast<uint32_t>(adjustment);
-	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
+	const auto result = StorageBufferInfo(graphics, buffer->Handle(), offset, size, buffer_offset);
 	if (resource.written) {
 		context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
 	}
@@ -789,72 +795,261 @@ static void LogUnmappedBufferDescriptor(uint64_t shader_hash, uint32_t resource,
 	    resource, shader_hash, address, size, written ? "written" : "read-only"));
 }
 
+namespace {
+
+// What a buffer descriptor binds. Null descriptors have no size.
+struct BufferRange {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+	// The size also depends on the memory map or on the stages' table reads.
+	bool varies = false;
+};
+
+} // namespace
+
+// The range before it is limited to mapped memory and away from table reads.
+static BufferRange DescribeBuffer(const PreparedBindings& prepared, uint32_t resource) {
+	const auto& metadata = prepared.runtime->module->info.info.buffers[resource];
+	const auto  descriptor =
+	    DecodeNativeDescriptor<ShaderBufferResource>(prepared.runtime->resources->buffers[resource]);
+	const auto address = descriptor.Base48();
+	auto       size    = descriptor.GetSize();
+	if (size != 0 && descriptor.Stride() == 0 && descriptor.OutOfBounds() == 2 &&
+	    !metadata.scalar) {
+		// OOB_SELECT=2 only tests NumRecords != 0; a zero-stride fetch
+		// still needs its full payload when NumRecords is smaller than it.
+		size = std::max(size, uint64_t {metadata.max_byte_extent});
+	}
+	if (address == 0 || size == 0) {
+		return {};
+	}
+	return {address, size,
+	        descriptor.NumRecords() == UINT32_MAX || size >= (uint64_t {1} << 30u)};
+}
+
+static BufferRange ResolveBuffer(const GraphicContext&              graphics,
+                                 std::span<PreparedBindings* const> stages,
+                                 const PreparedBindings& prepared, uint32_t resource) {
+	auto [address, size, varies] = DescribeBuffer(prepared, resource);
+	if (!varies) {
+		return {address, size, false};
+	}
+	const auto& program  = prepared.runtime->module->info;
+	const auto& metadata = program.info.buffers[resource];
+	const auto  descriptor =
+	    DecodeNativeDescriptor<ShaderBufferResource>(prepared.runtime->resources->buffers[resource]);
+	if (descriptor.NumRecords() == UINT32_MAX) {
+		if (metadata.written) {
+			// Sentinel write ranges end before tables captured by any bound stage.
+			for (const auto* reader: stages) {
+				for (const auto [read_address, read_size]:
+				     reader->runtime->resources->specialization_reads) {
+					if (read_size == 0) continue;
+					if (read_address > address) {
+						size = std::min(size, read_address - address);
+					} else if (address - read_address < read_size) {
+						EXIT("scalar resource reads overlap a shader buffer write\n");
+					}
+				}
+			}
+		}
+		const auto limit =
+		    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
+		    (graphics.StorageMinAlignment() - 1);
+		size = Libs::LibKernel::Memory::TryClampRangeSize(
+		    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}));
+	} else {
+		// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
+		// in pieces, so they end at their last committed range.
+		size = Libs::LibKernel::Memory::TryClampRangeSize(address, size, true);
+	}
+	if (size == 0) {
+		// The guest can leave a descriptor it does not use pointing at unmapped memory;
+		// hardware faults only on access, so it binds as a null descriptor. Logged once per
+		// address, so a real address bug still leaves a trace.
+		LogUnmappedBufferDescriptor(program.shader_hash, resource, address, descriptor.GetSize(),
+		                            metadata.written);
+		return {0, 0, varies};
+	}
+	return {address, size, varies};
+}
+
+// Smaller tables are not kept.
+static constexpr uint32_t MinTableRows = 4096;
+
+// `program` has at least MinTableRows buffers.
+static TableLayout FindTableLayout(const ShaderRecompiler::IR::CompiledShaderInfo& program) {
+	const auto& buffers = program.info.buffers;
+	const auto& last = buffers.back();
+	if (!last.written || last.descriptor_index == UINT32_MAX) {
+		return {};
+	}
+	auto first = static_cast<uint32_t>(buffers.size()) - 1u;
+	for (; first != 0; --first) {
+		const auto& row = buffers[first - 1u];
+		if (!row.written || row.descriptor_index == UINT32_MAX ||
+		    row.descriptor_index + 1u != buffers[first].descriptor_index ||
+		    row.scalar != last.scalar || row.max_byte_extent != last.max_byte_extent) {
+			break;
+		}
+	}
+	const auto count = static_cast<uint32_t>(buffers.size()) - first;
+	if (count < MinTableRows) {
+		return {};
+	}
+	return {first, buffers[first].descriptor_index, count, last.max_byte_extent, last.scalar};
+}
+
+static auto TableBufferCover(BufferCache& cache) {
+	return [&cache](uint64_t address, uint64_t size) {
+		return cache.FindCoveringBuffer(address, size);
+	};
+}
+
+static auto TableBufferFinder(BufferCache& cache) {
+	return [&cache](uint64_t address, uint64_t size) { return cache.FindBuffer(address, size); };
+}
+
+static auto TableRowBinder(RenderContext& context, KeptTable& table) {
+	return [&context, &table](const TableRanges::Row& row, BufferId id) {
+		const auto& buffer = context.GetBufferCache().GetBuffer(id);
+		uint32_t    offset = 0;
+		table.buffers[row.index] =
+		    StorageBufferInfo(context.GetGraphics(), buffer.Handle(), buffer.Offset(row.address),
+		                      row.size, offset);
+		table.offsets[row.index] = static_cast<uint8_t>(offset);
+		table.sizes[row.index]   = static_cast<uint32_t>(row.size + offset);
+	};
+}
+
+// Where the program's table is. Its count is 0 when there is none that can be kept.
+static TableLayout GetTableLayout(RenderContext&                     context,
+                                  std::span<PreparedBindings* const> stages,
+                                  const PreparedBindings&            prepared) {
+	const auto& module = *prepared.runtime->module;
+	if (module.info.stage != ShaderType::Compute ||
+	    module.info.info.buffers.size() < MinTableRows || stages.size() != 1) {
+		return {};
+	}
+	auto& kept  = context.GetBufferCache().GetKeptTables();
+	auto  found = kept.layouts.find(module.id);
+	if (found == kept.layouts.end()) {
+		found = kept.layouts.emplace(module.id, FindTableLayout(module.info)).first;
+	}
+	return found->second;
+}
+
+// The kept table with the program's current rows, built if there is none. Null when the rows
+// cannot be kept. Otherwise, the buffers of all rows exist afterwards. The buffers before the table
+// must already be found: the order decides how large new buffers get.
+static KeptTable* FindTable(RenderContext& context, std::span<PreparedBindings* const> stages,
+                            const PreparedBindings& prepared, const TableLayout& layout) {
+	using Value = ShaderRecompiler::IR::DescriptorValue;
+	// Nothing but the dwords that are compared.
+	static_assert(std::has_unique_object_representations_v<Value>);
+
+	auto&       cache    = context.GetBufferCache();
+	auto&       kept     = cache.GetKeptTables();
+	const auto& graphics = context.GetGraphics();
+	const auto values = std::span(prepared.runtime->resources->buffers)
+	                        .subspan(layout.first_resource, layout.count);
+	for (auto& table: kept.tables) {
+		if (table.layout.count != layout.count || table.layout.scalar != layout.scalar ||
+		    table.layout.max_byte_extent != layout.max_byte_extent ||
+		    std::memcmp(table.values.data(), values.data(), values.size_bytes()) != 0 ||
+		    !std::ranges::all_of(table.varying, [&](const KeptTable::VaryingRow& row) {
+			    const auto range =
+			        ResolveBuffer(graphics, stages, prepared, layout.first_resource + row.index);
+			    return range.address == row.address && range.size == row.size;
+		    })) {
+			continue;
+		}
+		table.ranges.Refresh(cache.GetChangeLog(), TableBufferCover(cache),
+		                     TableBufferFinder(cache), TableRowBinder(context, table));
+		table.layout   = layout;
+		table.last_use = ++kept.uses;
+		return &table;
+	}
+
+	// Every use resolves these again. Decide before a kept table is replaced.
+	constexpr uint32_t MaxVaryingRows = 256;
+	uint32_t           varying_rows   = 0;
+	for (uint32_t index = 0; index < layout.count; ++index) {
+		varying_rows += DescribeBuffer(prepared, layout.first_resource + index).varies ? 1u : 0u;
+		if (varying_rows > MaxVaryingRows) {
+			return nullptr;
+		}
+	}
+	// With this size and alignment, StorageBufferInfo accepts every offset.
+	const auto     alignment = graphics.StorageMinAlignment();
+	const uint64_t max_range = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	const uint64_t max_size  = alignment > 256 ? 0 : max_range - (alignment - 1);
+	std::vector<KeptTable::VaryingRow> varying;
+	std::vector<TableRanges::Row>      rows;
+	rows.reserve(layout.count);
+	for (uint32_t index = 0; index < layout.count; ++index) {
+		const auto range =
+		    ResolveBuffer(graphics, stages, prepared, layout.first_resource + index);
+		if (range.varies) {
+			varying.push_back({index, range.address, range.size});
+		}
+		if (range.size != 0) {
+			if (range.size > max_size || !GuestRange {range.address, range.size}.Valid()) {
+				// Binding the rows one at a time reports the first error.
+				return nullptr;
+			}
+			rows.push_back({range.address, range.size, index});
+		}
+	}
+	auto& table   = *std::ranges::min_element(kept.tables, {}, &KeptTable::last_use);
+	table.layout  = {};
+	table.varying = std::move(varying);
+	table.values.assign(values.begin(), values.end());
+	table.buffers.assign(layout.count, {nullptr, 0, vk::WholeSize});
+	table.offsets.assign(layout.count, 0);
+	table.sizes.assign(layout.count, 0);
+	table.ranges.Build(std::move(rows), BufferCache::CACHING_PAGESIZE, cache.GetChangeLog(),
+	                   TableBufferCover(cache), TableBufferFinder(cache),
+	                   TableRowBinder(context, table));
+	table.layout   = layout;
+	table.last_use = ++kept.uses;
+	return &table;
+}
+
 void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	KYTY_PROFILER_FUNCTION();
-	auto& cache = m_context.GetBufferCache();
+	auto&       cache    = m_context.GetBufferCache();
+	const auto& graphics = m_context.GetGraphics();
 	for (auto* stage: stages) {
 		auto&       prepared = *stage;
 		const auto& program  = prepared.runtime->module->info;
-		const auto& snapshot = *prepared.runtime->resources;
 		const auto& layout   = program.bindings;
+		prepared.table       = nullptr;
 		prepared.buffer_sources.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 		if (layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)] == 0) {
 			continue;
 		}
-		for (uint32_t resource = 0; resource < program.info.buffers.size(); ++resource) {
-			const auto& metadata = program.info.buffers[resource];
-			if (metadata.descriptor_index == UINT32_MAX) continue;
-			auto& source = prepared.buffer_sources[metadata.descriptor_index];
-			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
-			const auto address = descriptor.Base48();
-			auto size = descriptor.GetSize();
-			if (size != 0 && descriptor.Stride() == 0 && descriptor.OutOfBounds() == 2 &&
-			    !metadata.scalar) {
-				// OOB_SELECT=2 only tests NumRecords != 0; a zero-stride fetch
-				// still needs its full payload when NumRecords is smaller than it.
-				size = std::max(size, uint64_t {metadata.max_byte_extent});
+		const auto find = [&](uint32_t first, uint32_t last) {
+			for (auto resource = first; resource < last; ++resource) {
+				const auto index = program.info.buffers[resource].descriptor_index;
+				if (index == UINT32_MAX) continue;
+				const auto range = ResolveBuffer(graphics, stages, prepared, resource);
+				prepared.buffer_sources[index] =
+				    range.size == 0
+				        ? PreparedBindings::BufferSource {}
+				        : PreparedBindings::BufferSource {range.address, range.size,
+				                                          cache.FindBuffer(range.address, range.size)};
 			}
-			if (address == 0 || size == 0) {
-				source = {};
-				continue;
-			}
-			if (descriptor.NumRecords() == UINT32_MAX) {
-				if (program.info.buffers[resource].written) {
-					// Sentinel write ranges end before tables captured by any bound stage.
-					for (const auto* reader: stages) {
-						for (const auto [read_address, read_size]: reader->runtime->resources->specialization_reads) {
-							if (read_size == 0) continue;
-							if (read_address > address) {
-								size = std::min(size, read_address - address);
-							} else if (address - read_address < read_size) {
-								EXIT("scalar resource reads overlap a shader buffer write\n");
-							}
-						}
-					}
-				}
-				//  PPSA15246
-				const auto& graphics = m_context.GetGraphics();
-				const auto  limit =
-				    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
-				    (graphics.StorageMinAlignment() - 1);
-				size = Libs::LibKernel::Memory::TryClampRangeSize(
-				    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}));
-			} else if (size >= (uint64_t {1} << 30u)) {
-				//  PPSA18026
-				// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
-				// in pieces, so they end at their last committed range.
-				size = Libs::LibKernel::Memory::TryClampRangeSize(address, size, true);
-			}
-			if (size == 0) {
-				// The guest can leave a descriptor it does not use pointing at unmapped memory;
-				// hardware faults only on access, so it binds as a null descriptor. Logged once per
-				// address, so a real address bug still leaves a trace.
-				LogUnmappedBufferDescriptor(program.shader_hash, resource, address, descriptor.GetSize(),
-				                            metadata.written);
-				source = {};
-				continue;
-			}
-			source = {address, size, cache.FindBuffer(address, size)};
+		};
+		const auto count = static_cast<uint32_t>(program.info.buffers.size());
+		const auto table = GetTableLayout(m_context, stages, prepared);
+		const auto first = table.count == 0 ? count : table.first_resource;
+		find(0, first);
+		if (table.count != 0) {
+			prepared.table = FindTable(m_context, stages, prepared, table);
+		}
+		if (prepared.table == nullptr) {
+			find(first, count);
 		}
 	}
 }
@@ -864,6 +1059,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& program  = prepared.runtime->module->info;
 	const auto& snapshot = *prepared.runtime->resources;
 	const auto& layout   = program.bindings;
+	auto&       cache    = m_context.GetBufferCache();
 
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
@@ -873,16 +1069,42 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
-	for (const auto& resource: program.info.buffers) {
-		const auto index = resource.descriptor_index;
-		if (index == UINT32_MAX) continue;
-		uint32_t buffer_offset = 0;
-		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset);
-		pack_memory_offset(index, buffer_offset);
-		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
-		prepared.shader_data[layout.MemorySizeDword() + index] =
-		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
+	const auto bind = [&](uint32_t first, uint32_t last) {
+		for (auto i = first; i < last; ++i) {
+			const auto& resource = program.info.buffers[i];
+			const auto  index    = resource.descriptor_index;
+			if (index == UINT32_MAX) continue;
+			uint32_t buffer_offset = 0;
+			prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
+			                                              resource, buffer_offset);
+			pack_memory_offset(index, buffer_offset);
+			// Null bindings have a shader-visible size of zero. Vulkan null descriptors return zero
+			// on loads and discard stores.
+			prepared.shader_data[layout.MemorySizeDword() + index] =
+			    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
+		}
+	};
+	const auto count = static_cast<uint32_t>(program.info.buffers.size());
+	if (prepared.table == nullptr) {
+		bind(0, count);
+	} else {
+		auto&      table = *prepared.table;
+		const auto rows  = table.layout;
+		bind(0, rows.first_resource);
+		// Work since FindBuffers and the binds above can change buffers.
+		table.ranges.Refresh(cache.GetChangeLog(), TableBufferCover(cache),
+		                     TableBufferFinder(cache), TableRowBinder(m_context, table));
+		std::ranges::copy(table.buffers, prepared.buffers.begin() + rows.first_descriptor);
+		// Offsets are packed one byte each, from the low byte up.
+		static_assert(std::endian::native == std::endian::little);
+		std::memcpy(reinterpret_cast<uint8_t*>(prepared.shader_data.data() +
+		                                       layout.memory_offset_dword) +
+		                rows.first_descriptor,
+		            table.offsets.data(), table.offsets.size());
+		std::ranges::copy(table.sizes, prepared.shader_data.begin() + layout.MemorySizeDword() +
+		                                   rows.first_descriptor);
+		cache.MarkWritten(table.ranges.Writes(), table.ranges.Buffers());
+		m_context.GetTextureCache().InvalidateMemoryFromGPU(table.ranges.Bases());
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
@@ -1164,7 +1386,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
 		} else {
-			const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
+			const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout,
+			                                                      m_descriptor_writes);
 			for (auto& write: m_descriptor_writes) {
 				write.dstSet = set;
 			}

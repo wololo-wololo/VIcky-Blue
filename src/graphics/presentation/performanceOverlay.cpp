@@ -3,6 +3,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "imgui.h"
 #include "kernel/memory.h"
@@ -55,6 +56,23 @@ struct Hitch {
 	CounterTotals     deltas {};
 };
 
+std::string HitchActivity(const Hitch& hitch);
+
+// Each hitch also goes to the log with where its time went, for runs nobody watches.
+void LogHitch(const Hitch& hitch) {
+	const auto ms = [&](Counter counter) {
+		return static_cast<double>(hitch.deltas[static_cast<size_t>(counter)]) / 1e6;
+	};
+	std::printf("Perf hitch: %.0f ms: guest GPU %.0f ms, compile %.0f ms, GPU wait %.0f ms, "
+	            "present %.0f ms, draws %.0f, dispatches %.0f; %s\n",
+	            hitch.ms, ms(Counter::GpuThreadBusyNs),
+	            ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs), ms(Counter::GpuWaitNs),
+	            ms(Counter::PresentNs),
+	            static_cast<double>(hitch.deltas[static_cast<size_t>(Counter::Draws)]),
+	            static_cast<double>(hitch.deltas[static_cast<size_t>(Counter::Dispatches)]),
+	            HitchActivity(hitch).c_str());
+}
+
 // Tables as wide as their columns; the default fills the window, which an auto-resizing
 // window then never shrinks.
 constexpr ImGuiTableFlags TABLE_FLAGS =
@@ -99,6 +117,7 @@ struct FrameWindow {
 					hitch.deltas[i] = totals[i] - flip_totals[i];
 				}
 				next_hitch = (next_hitch + 1) % HITCH_HISTORY;
+				LogHitch(hitch);
 			}
 			average_ms = average_ms > 0.0f ? average_ms * 0.95f + ms * 0.05f : ms;
 		}
@@ -448,12 +467,12 @@ std::string HitchActivity(const Hitch& hitch) {
 	for (const auto& item: std::span(activity).first<2>()) {
 		add(item.ms >= std::max(1.0, hitch.ms * 0.1), Fmt("%s %.0f ms", item.name, item.ms));
 	}
-	const double uploads =
-	    (delta(Counter::TextureUploadBytes) + delta(Counter::BufferUploadBytes)) /
-	    (1024.0 * 1024.0);
+	const double tex_uploads = delta(Counter::TextureUploadBytes) / (1024.0 * 1024.0);
+	const double buf_uploads = delta(Counter::BufferUploadBytes) / (1024.0 * 1024.0);
+	const double uploads     = tex_uploads + buf_uploads;
 	const double reads = delta(Counter::GuestFileReadBytes) / (1024.0 * 1024.0);
 	add(delta(Counter::SwapchainRecreations) > 0, "swapchain rebuild");
-	add(uploads >= 8.0, Fmt("uploads %.0f MB", uploads));
+	add(uploads >= 8.0, Fmt("uploads %.0f MB (buf %.0f, tex %.0f)", uploads, buf_uploads, tex_uploads));
 	add(reads >= 1.0, Fmt("file reads %.0f MB", reads));
 	if (text.empty()) {
 		add(ms(Counter::GpuThreadBusyNs) >= std::max(1.0, hitch.ms * 0.1),
@@ -745,7 +764,36 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 
 } // namespace
 
+// Logs a gap between presented guest flips long enough to look like a freeze, with the modules and
+// pipelines that any thread finished in it. They need not have caused the gap, and a build that is
+// still running is not counted. A freeze that never ends is not logged. O(1) per flip.
+static void LogFrameGap() {
+	const Common::DebugCounters::ScopedBuilt flip_counter(Common::DebugCounters::Built::Flips);
+	using Common::DebugCounters::Built;
+	constexpr auto                 MinGap = std::chrono::seconds(3);
+	static std::mutex              mutex;
+	static Clock::time_point       last {};
+	static std::array<uint64_t, 2> work {};
+	static uint64_t                flips = 0;
+	std::scoped_lock               lock(mutex);
+	const auto                     now = Clock::now();
+	const std::array<uint64_t, 2>  done {Common::DebugCounters::Get(Built::Modules),
+	                                     Common::DebugCounters::Get(Built::Pipelines)};
+	if (last != Clock::time_point {} && now - last >= MinGap) {
+		Log::WriteToConsoleAndLog(Fmt(
+		    "no guest flip for %lld ms before flip %llu: %llu shaders, %llu pipelines finished\n",
+		    static_cast<long long>(
+		        std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count()),
+		    static_cast<unsigned long long>(flips), static_cast<unsigned long long>(done[0] - work[0]),
+		    static_cast<unsigned long long>(done[1] - work[1])));
+	}
+	last = now;
+	work = done;
+	flips++;
+}
+
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept {
+	LogFrameGap();
 	if (!Common::DebugCounters::Enabled()) {
 		return;
 	}

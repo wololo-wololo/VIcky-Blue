@@ -50,6 +50,11 @@ public:
 	[[nodiscard]] DynamicState&    GetDynamicState() noexcept { return m_dynamic_state; }
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
+	[[nodiscard]] size_t CommandBufferCount() const noexcept { return m_command_pool.Size(); }
+	[[nodiscard]] size_t PendingOperationCount() {
+		std::lock_guard lock(m_operation_mutex);
+		return m_pending_operations.size();
+	}
 
 private:
 	class CommandPool {
@@ -58,7 +63,8 @@ private:
 		~CommandPool();
 		KYTY_CLASS_NO_COPY(CommandPool);
 
-		vk::CommandBuffer Commit();
+		vk::CommandBuffer    Commit();
+		[[nodiscard]] size_t Size() const noexcept { return m_buffers.size(); }
 
 	private:
 		static constexpr size_t GrowStep = 4;

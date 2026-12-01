@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -1060,6 +1061,16 @@ static uint32_t* AppendCommandRecord(uint64_t                        command_buf
 	}
 
 	auto* record_addr = reinterpret_cast<uint32_t*>(state.buffer + state.write_offset);
+	static const bool          s_probe_enabled = std::getenv("KYTY_APR_PROBE") != nullptr;
+	if (s_probe_enabled) {
+		static std::atomic<uint32_t> s_probe_records {0};
+		const auto                   probe_index = s_probe_records.fetch_add(1, std::memory_order_relaxed);
+		if (probe_index < 96) {
+			LOGF("APR probe append: cb=0x%016" PRIx64 " buffer=0x%016" PRIx64
+			     " offset=0x%08" PRIx64 " bytes=0x%02" PRIx64 " kind=%zu\n",
+			     command_buffer, state.buffer, state.write_offset, record_size, command.index());
+		}
+	}
 	std::memset(record_addr, 0, static_cast<size_t>(record_size));
 	state.commands.push_back({state.write_offset, std::move(command)});
 	CommitCommandBufferRecord(command_buffer, state, record_size);
@@ -1214,7 +1225,27 @@ private:
 			uint32_t error_offset = 0;
 			if (submission.cursor < submission.commands.size()) {
 				const auto& command = submission.commands[submission.cursor++];
+				static const bool s_probe_enabled = std::getenv("KYTY_APR_PROBE") != nullptr;
+				if (s_probe_enabled) {
+					static std::atomic<uint32_t> s_probe_executions {0};
+					const auto probe_index = s_probe_executions.fetch_add(1, std::memory_order_relaxed);
+					if (probe_index < 128) {
+						LOGF("APR probe execute begin: submission=%" PRIu32 " cursor=%zu offset=0x%08"
+						     PRIx64 " kind=%zu\n",
+						     submission.id, submission.cursor - 1, command.record_offset,
+						     command.data.index());
+					}
+				}
 				result              = ExecuteCommand(command);
+				if (s_probe_enabled && result != OK) {
+					static std::atomic<uint32_t> s_probe_failures {0};
+					if (s_probe_failures.fetch_add(1, std::memory_order_relaxed) < 32) {
+						LOGF("APR probe execute failed: submission=%" PRIu32
+						     " result=0x%08" PRIx32 " offset=0x%08" PRIx32 "\n",
+						     submission.id, static_cast<uint32_t>(result),
+						     static_cast<uint32_t>(command.record_offset));
+					}
+				}
 				if (result != OK) {
 					error_offset = static_cast<uint32_t>(command.record_offset);
 				}
@@ -1264,6 +1295,45 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 		                                      return command.record_offset < offset;
 	                                      }),
 	                     state.commands.end());
+	static const bool          s_probe_enabled = std::getenv("KYTY_APR_PROBE") != nullptr;
+	if (s_probe_enabled) {
+		static std::atomic<uint32_t> s_probe_submissions {0};
+		const auto                   probe_index = s_probe_submissions.fetch_add(1, std::memory_order_relaxed);
+		if (probe_index < 64) {
+			LOGF("APR probe submit: engine=%u cb=0x%016" PRIx64 " bytes=0x%08" PRIx64
+			     " offset=0x%08" PRIx64 " commands=%zu priority=%" PRIu32 " result=%p\n",
+			     amm ? 1u : 0u, command_buffer, end, state.write_offset, state.commands.size(), priority,
+			     result);
+			size_t command_index = 0;
+			for (const auto& command: state.commands) {
+				if (command_index++ == 64) {
+					LOGF("\tAPR probe command list truncated: %zu remaining\n",
+					     state.commands.size() - 64);
+					break;
+				}
+				if (const auto* wait = std::get_if<CommandBufferState::WaitCommand>(&command.data)) {
+					LOGF("\tAPR probe command: offset=0x%08" PRIx64
+					     " kind=wait source=0x%016" PRIx64 " value=0x%016" PRIx64
+					     " compare=%u counter=%u\n",
+					     command.record_offset, wait->source, wait->value, wait->compare,
+					     wait->is_counter ? 1u : 0u);
+				} else if (const auto* read = std::get_if<CommandBufferState::ReadFileCommand>(&command.data)) {
+					LOGF("\tAPR probe command: offset=0x%08" PRIx64
+					     " kind=read file=0x%08" PRIx32 " dst=0x%016" PRIx64
+					     " file_offset=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+					     command.record_offset, read->file_id, read->destination, read->file_offset,
+					     read->size);
+				} else if (const auto* write = std::get_if<CommandBufferState::WriteAddressCommand>(&command.data)) {
+					LOGF("\tAPR probe command: offset=0x%08" PRIx64
+					     " kind=write-address target=0x%016" PRIx64 " value=0x%016" PRIx64 "\n",
+					     command.record_offset, write->address, write->value);
+				} else {
+					LOGF("\tAPR probe command: offset=0x%08" PRIx64 " kind=%zu\n",
+					     command.record_offset, command.data.index());
+				}
+			}
+		}
+	}
 	const uint32_t id = out_submission_id != nullptr ? AprShared::AllocateSubmissionId() : 0;
 	if (out_submission_id != nullptr) {
 		AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id), id);

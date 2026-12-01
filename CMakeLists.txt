@@ -429,7 +429,7 @@ list(REMOVE_ITEM kyty_emulator_src ${spatial_renderer_src})
 add_library(kyty_spatial_audio STATIC ${spatial_renderer_src})
 target_link_libraries(kyty_spatial_audio PRIVATE common OpenAL::OpenAL)
 
-set(kyty_emulator_link_libraries common Vulkan::Headers SPIRV-Tools-static SDL3::SDL3-static kyty_spatial_audio imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
+set(kyty_emulator_link_libraries common Vulkan::Headers SPIRV-Tools-opt SPIRV-Tools-static SDL3::SDL3-static kyty_spatial_audio imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
 
 # Linux system libraries.
 if(LINUX)
@@ -549,9 +549,20 @@ add_executable(slot_vector_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(slot_vector_tests PRIVATE ${inc_headers})
 
+add_executable(pm4_compute_scanner_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/Pm4ComputeScannerTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/pm4ComputeScanner.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/csRegisters.cpp"
+)
+target_include_directories(pm4_compute_scanner_tests PRIVATE ${inc_headers})
+
 add_executable(fetch_order_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FetchOrderTests.cpp")
 target_link_libraries(fetch_order_tests common kyty_test_gtest)
 target_include_directories(fetch_order_tests PRIVATE ${inc_headers})
+
+add_executable(kept_table_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/KeptTableTests.cpp")
+target_link_libraries(kept_table_tests common kyty_test_gtest)
+target_include_directories(kept_table_tests PRIVATE ${inc_headers})
 
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
@@ -859,6 +870,7 @@ if(BUILD_TESTING)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME fetch_order COMMAND $<TARGET_FILE:fetch_order_tests>)
+	add_test(NAME kept_table COMMAND $<TARGET_FILE:kept_table_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
@@ -867,6 +879,7 @@ if(BUILD_TESTING)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
+	add_test(NAME pm4_compute_scanner COMMAND $<TARGET_FILE:pm4_compute_scanner_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
@@ -982,6 +995,7 @@ if(BUILD_TESTING)
 		memory_tracker_tests
 		page_manager_tests
 		fetch_order_tests
+		kept_table_tests
 		build_flags_tests
 		archive_file_tests
 		trophy_system_tests
@@ -990,6 +1004,7 @@ if(BUILD_TESTING)
 		bit_array_tests
 		lru_cache_tests
 		common_tests
+		pm4_compute_scanner_tests
 		shader_vertex_metadata_tests
 		resource_materialization_tests
 		resource_tracking_tests

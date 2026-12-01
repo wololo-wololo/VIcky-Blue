@@ -21,7 +21,7 @@
 #include <vector>
 
 namespace Xbyak {
-class CodeGenerator;
+class CodeArray;
 }
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -375,7 +375,7 @@ inline constexpr uint32_t ImageBindingCount           = 50u;
 // Resident image heaps share one sampled-image array at binding 0 of this set. A heap slot
 // word is kind << ImageHeapKindShift | element; element 0 is the null descriptor.
 inline constexpr uint32_t ImageHeapSet                = 1u;
-inline constexpr uint32_t ImageHeapCapacity           = 65536u;
+inline constexpr uint32_t ImageHeapCapacity           = 262144u;
 inline constexpr uint32_t ImageHeapKindShift          = 20u;
 
 enum class DescriptorBindingKind : uint32_t {
@@ -735,6 +735,16 @@ struct ResourcePlan {
 		std::vector<uint32_t> values;
 		bool                  resolved = false;
 	};
+	// What the rows of a large buffer table last gave. It depends on nothing but these words and
+	// this geometry (and the plan), and every materialization reads the words again.
+	struct BufferTable {
+		std::vector<uint32_t>        words;
+		uint64_t                     first = 0;
+		uint64_t                     step  = 0;
+		uint64_t                     count = 0;
+		std::vector<DescriptorValue> candidates; // Distinct non-null rows, without padding.
+		std::vector<uint32_t>        mapping;    // With the word before it for its length.
+	};
 
 	ResourcePlan();
 	~ResourcePlan();
@@ -759,16 +769,23 @@ struct ResourcePlan {
 	bool                                capture_specialization_reads = false;
 	bool                                srt_plan_complete          = false;
 	bool                                resource_tracking_complete = false;
+	// GPU-selected buffer tables with at least this many candidates take runtime layouts; 0
+	// uses the global threshold. A program whose small tables keep respecializing lowers it.
+	uint32_t                            runtime_layout_min_candidates = 0;
+	// Most candidate slots each runtime-layout table of this plan padded to: tables never pad to
+	// fewer, so one whose candidates shrink back keeps its module.
+	mutable std::vector<uint32_t>       runtime_layout_slots; // By buffer resource index.
 	ShaderInfo                          info;
 	UniformFillPlan                     uniform_fill;
 	// x86 walker over the retained SRT, descriptor and condition values.
-	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
+	std::unique_ptr<Xbyak::CodeArray> srt_code;
 	uint32_t                              srt_user_data = 0; // User-data DWORDs the walker reads.
 	uint32_t                              srt_captures  = 0; // Scratch offset of loaded addresses.
 	// GPU-thread scratch for walker results and material keys.
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;
 	mutable std::vector<SelectorKeys>       selector_keys;
+	mutable std::vector<BufferTable>        buffer_tables; // By buffer resource index.
 };
 
 struct Program: ResourcePlan {

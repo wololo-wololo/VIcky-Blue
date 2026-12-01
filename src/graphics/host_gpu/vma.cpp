@@ -108,6 +108,8 @@ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> 
 		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
 		heaps[heap] = {.usage        = budgets[heap].usage,
 		               .budget       = budgets[heap].budget,
+		               .owned        = budgets[heap].statistics.blockBytes,
+		               .live         = budgets[heap].statistics.allocationBytes,
 		               .allocations  = budgets[heap].statistics.allocationCount,
 		               .device_local = static_cast<bool>(properties.flags &
 		                                                 vk::MemoryHeapFlagBits::eDeviceLocal)};

@@ -30,6 +30,10 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& input_info, std::vector<ui
 void BuildStageStaticKey(const ShaderPixelInputInfo& input_info, std::vector<uint32_t>& key);
 void BuildStageStaticKey(const ShaderComputeInputInfo& input_info, std::vector<uint32_t>& key);
 
+// PrepareProgram ends the process for an address that is not mapped; a lookahead, whose dispatch
+// may never run, asks first.
+[[nodiscard]] bool ShaderIsMapped(uint64_t addr);
+
 // The preparers below fill an input info the caller value-initializes.
 ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context& context,
                             const HW::UserConfig& user_config, ShaderVertexInputInfo& input_info);

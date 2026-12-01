@@ -9,9 +9,11 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -24,6 +26,41 @@ struct TextureBinding {
 	TextureCache::ImageDesc    desc;
 	vk::ImageLayout            layout = vk::ImageLayout::eUndefined;
 	std::vector<vk::ImageView> mip_views;
+};
+
+// A large written table at the end of a compute program's buffers. Its rows have consecutive
+// descriptors and the same size rules.
+struct TableLayout {
+	uint32_t first_resource   = 0;
+	uint32_t first_descriptor = 0;
+	uint32_t count            = 0; // 0 without a table.
+	uint32_t max_byte_extent  = 0;
+	bool     scalar           = false;
+};
+
+// The bindings of a table, kept for later dispatches with the same descriptors.
+struct KeptTable {
+	// A row whose size also depends on the memory map or on the call's table reads.
+	struct VaryingRow {
+		uint32_t index   = 0;
+		uint64_t address = 0;
+		uint64_t size    = 0;
+	};
+
+	TableLayout                                        layout; // Of its last user.
+	std::vector<ShaderRecompiler::IR::DescriptorValue> values;
+	std::vector<VaryingRow>                            varying;
+	TableRanges                                        ranges;
+	std::vector<vk::DescriptorBufferInfo>              buffers;
+	std::vector<uint8_t>                               offsets;
+	std::vector<uint32_t>                              sizes;
+	uint64_t                                           last_use = 0;
+};
+
+struct KeptTables {
+	std::unordered_map<uint64_t, TableLayout> layouts; // By module id.
+	std::array<KeptTable, 4>                  tables;
+	uint64_t                                  uses = 0;
 };
 
 struct PreparedBindings {
@@ -43,6 +80,8 @@ struct PreparedBindings {
 	// Keep the resolved guest range through cache preparation; only the host buffer ID may
 	// become stale and need resolving again when bindings are rebound.
 	std::vector<BufferSource>             buffer_sources;
+	// Binds the rows at the end of the buffers, which have no sources then.
+	KeptTable*                            table = nullptr;
 	std::vector<vk::DescriptorBufferInfo> buffers;
 	std::vector<TextureBinding>           images;
 	std::vector<ImageSource>              image_sources;

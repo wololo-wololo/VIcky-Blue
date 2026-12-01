@@ -23,6 +23,8 @@ int GetThreadIdUnique();
 // Gives the calling thread the host's top-ranked physical core, which other emulator threads
 // leave. Returns the lowest logical processor it reserves, or -1 when no core is reserved.
 int ReserveCoreForCurrentThread();
+// Lowers the calling thread below the emulator's own threads, for work nothing waits on yet.
+void LowerCurrentThreadPriority();
 #ifdef __linux__
 // Gives the calling thread the affinity the process started with, which exec keeps.
 void RestoreProcessAffinity();

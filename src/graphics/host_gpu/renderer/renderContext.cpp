@@ -1,16 +1,20 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fmt/format.h>
+#include <string>
 
 namespace Libs::Graphics {
 
@@ -259,6 +263,84 @@ void RenderContext::PrepareBda() {
 	m_fault_process_pending = true;
 }
 
+// Debug aid: KYTY_MEMORY_LOG=<seconds> logs, that often, the GPU heaps and the time and transfers
+// of the cache cleanup since the last line. The transfer and eviction counts need the panel.
+// Called by the GPU thread only; off by default.
+static int MemoryLogSeconds() {
+	static const int seconds = [] {
+		const char* text = std::getenv("KYTY_MEMORY_LOG");
+		return text != nullptr ? std::atoi(text) : 0;
+	}();
+	return seconds;
+}
+
+static void LogMemory(RenderContext& context, const std::array<double, 2>& cleanup_ms) {
+	const auto& graphics = context.GetGraphics();
+	using Clock = std::chrono::steady_clock;
+	using Common::DebugCounters::Counter;
+	constexpr std::array counters {Counter::TextureUploadBytes, Counter::TextureDownloadBytes,
+	                               Counter::BufferUploadBytes,  Counter::BufferDownloadBytes,
+	                               Counter::TextureEvictions,   Counter::BufferEvictions,
+	                               Counter::GpuWaitNs};
+	static Clock::time_point                     last = Clock::now();
+	static std::array<double, 2>                 total {}, worst {};
+	static std::array<uint64_t, counters.size()> before {};
+	static uint64_t                              calls = 0;
+	calls++;
+	for (size_t i = 0; i < total.size(); i++) {
+		total[i] += cleanup_ms[i];
+		worst[i] = std::max(worst[i], cleanup_ms[i]);
+	}
+	const auto now = Clock::now();
+	if (now - last < std::chrono::seconds(MemoryLogSeconds())) return;
+
+	constexpr double MiB = 1024.0 * 1024.0;
+	std::string      text = fmt::format("KYTY_MEMORY_LOG: {:.1f} s",
+	                                    std::chrono::duration<double>(now - last).count());
+	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
+	const auto count = graphics.GetHeapUsage(heaps);
+	for (uint32_t i = 0; i < count; i++) {
+		const auto& heap = heaps[i];
+		text += fmt::format(" | heap {}{}: used {:.0f} of {:.0f}, ours {:.0f}, live {:.0f} MiB", i,
+		                    heap.device_local ? " local" : "", heap.usage / MiB, heap.budget / MiB,
+		                    heap.owned / MiB, heap.live / MiB);
+	}
+	text += fmt::format(" | {} cleanups: textures {:.0f} ms (worst {:.0f}), buffers {:.0f} ms "
+	                    "(worst {:.0f})",
+	                    calls, total[0], worst[0], total[1], worst[1]);
+	std::array<uint64_t, counters.size()> change {};
+	for (size_t i = 0; i < counters.size(); i++) {
+		const auto value = Common::DebugCounters::Get(counters[i]);
+		change[i]        = value - before[i];
+		before[i]        = value;
+	}
+	text += fmt::format(" | texture up {:.0f} down {:.0f}, buffer up {:.0f} down {:.0f} MiB, evicted "
+	                    "{} textures {} buffers, GPU wait {} ms",
+	                    change[0] / MiB, change[1] / MiB, change[2] / MiB, change[3] / MiB, change[4],
+	                    change[5], change[6] / 1000000);
+	const auto readbacks = context.GetBufferCache().TakeReadbackStats();
+	uint32_t   repeated  = 0;
+	for (const auto& [window, hits]: readbacks.windows) repeated = std::max(repeated, hits);
+	text += " | readbacks";
+	for (int gpu = 0; gpu < 2; gpu++) {
+		for (int write = 0; write < 2; write++) {
+			text += fmt::format(" {} {} {} in {:.0f} ms,", gpu != 0 ? "GPU thread" : "other threads",
+			                    write != 0 ? "writes" : "reads", readbacks.count[gpu][write],
+			                    readbacks.ms[gpu][write]);
+		}
+	}
+	text += fmt::format(" {} windows, one up to {} times | {} command buffers, {} descriptor pools, "
+	                    "{} pending operations\n",
+	                    readbacks.windows.size(), repeated,
+	                    context.GetCommandScheduler().CommandBufferCount(),
+	                    context.GetDescriptorHeap().PoolCount(),
+	                    context.GetCommandScheduler().PendingOperationCount());
+	Log::WriteToConsoleAndLog(text);
+	last  = now;
+	total = worst = {};
+	calls = 0;
+}
+
 void RenderContext::RunGarbageCollector() {
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
@@ -266,8 +348,19 @@ void RenderContext::RunGarbageCollector() {
 	}
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.ProcessDownloadImages();
-	m_texture_cache.RunGarbageCollector();
-	m_buffer_cache.RunGarbageCollector();
+	if (MemoryLogSeconds() > 0) {
+		using Clock      = std::chrono::steady_clock;
+		using Ms         = std::chrono::duration<double, std::milli>;
+		const auto start = Clock::now();
+		m_texture_cache.RunGarbageCollector();
+		const auto middle = Clock::now();
+		m_buffer_cache.RunGarbageCollector();
+		const std::array cleanup_ms {Ms(middle - start).count(), Ms(Clock::now() - middle).count()};
+		LogMemory(*this, cleanup_ms);
+	} else {
+		m_texture_cache.RunGarbageCollector();
+		m_buffer_cache.RunGarbageCollector();
+	}
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
 	}

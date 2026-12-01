@@ -13,6 +13,7 @@ Only derived facts leave the machine: error messages, symbol ids, shader hashes 
 Paths are removed. The log itself is never uploaded.
 """
 import argparse
+import codecs
 import hashlib
 import json
 import os
@@ -57,8 +58,20 @@ class Problem:
             self.examples.append(example)
 
 
+def log_encoding(path):
+    """Windows PowerShell's Tee-Object and > write UTF-16, where no pattern would match as UTF-8."""
+    with open(path, "rb") as log:
+        start = log.read(3)
+    if start.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    return "utf-8-sig"
+
+
 def parse(path):
     problems = OrderedDict()
+
+    gaps = []
+    slow = {"pipeline": [], "translation": []}
 
     def get(sig, title, labels, summary):
         if sig not in problems:
@@ -69,7 +82,7 @@ def parse(path):
     in_error = False
     in_build = False
     details = {"resource tracking failed": set(), "resource specialization failed": set()}
-    with open(path, "r", encoding="utf-8", errors="replace") as log:
+    with open(path, "r", encoding=log_encoding(path), errors="replace") as log:
         for raw in log:
             line = raw.rstrip("\r\n")
 
@@ -77,7 +90,8 @@ def parse(path):
                 in_build = True
                 continue
             if in_build:
-                build = scrub(line)
+                # Build lines can include the title name in the emulator's window metadata.
+                build = "<build details scrubbed>"
                 in_build = False
                 continue
             if line.startswith("--- Error ---"):
@@ -148,6 +162,48 @@ def parse(path):
                     "shader could not be used.").add(shader)
                 continue
 
+            m = re.search(r"no guest flip for (\d+) ms before flip \d+: "
+                          r"(\d+) shaders, (\d+) pipelines finished", line)
+            if m:
+                get("frame-gap",
+                    "renderer: long gaps between frames",
+                    ["investigation"],
+                    "No guest flip was presented for three seconds or more. The examples are the "
+                    "longest gaps, with the shaders and pipelines that any thread finished in "
+                    "them, which need not be the cause.").add()
+                gaps.append(tuple(int(g) for g in m.groups()))
+                continue
+
+            # The log has most builds of 100 ms or more, but not start-up, recipe rebuild,
+            # optimized or lookahead ones. Only those of a second or more count here.
+            m = re.search(r"slow ((?:graphics|compute|async compute) pipeline): (\d+) ms"
+                          r"( \(unoptimized\))? stages:((?: 0x[0-9a-f]{16})+)\s*$", line)
+            if m:
+                if int(m.group(2)) >= 1000:
+                    get("slow-pipeline",
+                        "renderer: slow pipeline builds",
+                        ["investigation"],
+                        "Each of these pipelines took a second or more to build. The examples are "
+                        "the longest. Compute pipelines were built on the render thread and async "
+                        "compute ones on a worker, which a dispatch may still have waited for. "
+                        "Graphics ones can be either, so compare them with the frame gaps.").add()
+                    slow["pipeline"].append((int(m.group(2)), m.group(1) + (m.group(3) or ""),
+                                             m.group(4).strip()))
+                continue
+
+            m = re.search(r"slow translation: (\d+) ms, shader=(0x[0-9a-f]{16}) stage=\w+ "
+                          r"reason=(new (?:program|callees|variant)(?: \(lookahead\))?)\s*$", line)
+            if m:
+                if int(m.group(1)) >= 1000:
+                    get("slow-translation",
+                        "shader: slow translations",
+                        ["investigation"],
+                        "Translating each of these shaders, and extracting its resource plan for "
+                        "a new program or new callees, took a second or more. The examples are "
+                        "the longest.").add()
+                    slow["translation"].append((int(m.group(1)), m.group(3), m.group(2)))
+                continue
+
             m = re.match(r"\s*Equeue wait timedout: (.+)", line)
             if m:
                 name = m.group(1).strip()
@@ -156,6 +212,18 @@ def parse(path):
                     ["investigation"],
                     "A guest thread waits for this event and never receives it.").add()
                 continue
+    if gaps:
+        problems["frame-gap"].examples = [
+            "%d ms, %d shaders, %d pipelines finished" % g for g in sorted(set(gaps), reverse=True)[:6]]
+    for kind, builds in slow.items():
+        if not builds:
+            continue
+        problem = problems["slow-" + kind]
+        # The same stages can belong to different pipeline states or variants.
+        repeated = sum(n > 1 for n in Counter(b[2] for b in builds).values())
+        problem.examples = ["total %d ms, shaders or stage sets with more than one slow build: %d"
+                            % (sum(b[0] for b in builds), repeated)]
+        problem.examples += ["%d ms, %s, %s" % b for b in sorted(set(builds), reverse=True)[:5]]
     for reason, found in details.items():
         p = problems.get("compute-skip:" + reason.replace(" ", "-"))
         if p and found:

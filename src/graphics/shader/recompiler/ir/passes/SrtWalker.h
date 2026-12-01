@@ -3,6 +3,7 @@
 
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <memory>
 #include <algorithm>
 #include <span>
 
@@ -66,6 +67,22 @@ enum class RuntimeValueType { Any, Integer, ImmutableInteger, StorageImmutableIn
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value,
                           RuntimeValueType type = RuntimeValueType::Any);
+
+// ValidateRuntimeValue for many values of a program that doesn't change meanwhile: shared operands
+// are checked once where the result allows it.
+class RuntimeValueValidator {
+public:
+	RuntimeValueValidator(const ResourcePlan& program, RuntimeValueType type);
+	~RuntimeValueValidator();
+	RuntimeValueValidator(const RuntimeValueValidator&)            = delete;
+	RuntimeValueValidator& operator=(const RuntimeValueValidator&) = delete;
+
+	[[nodiscard]] bool Validate(Value value);
+
+private:
+	struct Impl;
+	std::unique_ptr<Impl> m_impl;
+};
 // Uniform across a compute wave, including values derived from its workgroup ID.
 // This does not imply that the host can evaluate the value.
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);

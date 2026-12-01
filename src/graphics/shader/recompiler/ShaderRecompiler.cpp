@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+
 #include "graphics/shader/recompiler/ShaderCalls.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 
@@ -20,10 +21,17 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <map>
+#include <optional>
 #include <span>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler {
@@ -38,6 +46,383 @@ std::string MakeIrDump(std::string_view cfg, const IR::Program& ir) {
 	                    ir.dispatcher_fallback ? "dispatcher" : "structured", ir.scratch_dwords);
 	dump += IR::ProgramToString(ir);
 	return dump;
+}
+
+bool IsCommonable(IR::ValueOpcode opcode) {
+	using IR::ValueOpcode;
+	switch (opcode) {
+		case ValueOpcode::BitCastU16F16:
+		case ValueOpcode::BitCastF16U16:
+		case ValueOpcode::BitCastU64F64:
+		case ValueOpcode::BitCastF64U64:
+		case ValueOpcode::ConvertU16U32:
+		case ValueOpcode::ConvertU32U16:
+		case ValueOpcode::ConvertU8U32:
+		case ValueOpcode::ConvertU32U8:
+		case ValueOpcode::ConvertF16F32:
+		case ValueOpcode::ConvertS32F32:
+		case ValueOpcode::ConvertU32F32:
+		case ValueOpcode::ConvertF64S32:
+		case ValueOpcode::ConvertF32F64:
+		case ValueOpcode::ConvertF64F32:
+		case ValueOpcode::ConvertF32U32:
+		case ValueOpcode::ConvertF64U32:
+		case ValueOpcode::CompositeConstructU64:
+		case ValueOpcode::CompositeConstructU32x2:
+		case ValueOpcode::CompositeConstructU32x3:
+		case ValueOpcode::CompositeConstructF32x2:
+		case ValueOpcode::PackHalf2x16:
+		case ValueOpcode::PackSnorm2x16:
+		case ValueOpcode::PackUnorm2x16:
+		case ValueOpcode::PackFloat2x16Rtz:
+		case ValueOpcode::SelectU32:
+		case ValueOpcode::SelectU1:
+		case ValueOpcode::SelectF32:
+		case ValueOpcode::SelectF64:
+		case ValueOpcode::BitCastF32U32:
+		case ValueOpcode::BitCastU32F32:
+		case ValueOpcode::FPAbs32:
+		case ValueOpcode::FPNeg32:
+		case ValueOpcode::BitFieldUExtract:
+		case ValueOpcode::BitFieldInsert:
+		case ValueOpcode::BitFieldSExtract:
+		case ValueOpcode::ConvertF32F16:
+		case ValueOpcode::IAdd32:
+		case ValueOpcode::IAdd64:
+		case ValueOpcode::ISub64:
+		case ValueOpcode::ShiftLeftLogical32:
+		case ValueOpcode::ShiftLeftLogical64:
+		case ValueOpcode::ShiftRightLogical32:
+		case ValueOpcode::ShiftRightLogical64:
+		case ValueOpcode::ShiftRightArithmetic32:
+		case ValueOpcode::ShiftRightArithmetic64:
+		case ValueOpcode::IMul32:
+		case ValueOpcode::UDiv32:
+		case ValueOpcode::SMulHi:
+		case ValueOpcode::UMulHi:
+		case ValueOpcode::IAbs32:
+		case ValueOpcode::CompositeConstructU32x4:
+		case ValueOpcode::BitwiseAnd32:
+		case ValueOpcode::BitwiseAnd64:
+		case ValueOpcode::BitwiseOr32:
+		case ValueOpcode::BitwiseXor32:
+		case ValueOpcode::FPMul32:
+		case ValueOpcode::BitwiseNot32:
+		case ValueOpcode::BitReverse32:
+		case ValueOpcode::BitCount32:
+		case ValueOpcode::FindUMsb32:
+		case ValueOpcode::FindILsb32:
+		case ValueOpcode::ISub32:
+		case ValueOpcode::FPSub32:
+		case ValueOpcode::SMin32:
+		case ValueOpcode::UMin32:
+		case ValueOpcode::SMax32:
+		case ValueOpcode::UMax32:
+		case ValueOpcode::SMinTri32:
+		case ValueOpcode::UMinTri32:
+		case ValueOpcode::SMaxTri32:
+		case ValueOpcode::UMaxTri32:
+		case ValueOpcode::SMedTri32:
+		case ValueOpcode::UMedTri32:
+		case ValueOpcode::SLessThan32:
+		case ValueOpcode::SLessThan64:
+		case ValueOpcode::SLessThanEqual64:
+		case ValueOpcode::ULessThanEqual64:
+		case ValueOpcode::UGreaterThanEqual64:
+		case ValueOpcode::ULessThan32:
+		case ValueOpcode::ULessThan64:
+		case ValueOpcode::IEqual32:
+		case ValueOpcode::IEqual64:
+		case ValueOpcode::SLessThanEqual32:
+		case ValueOpcode::ULessThanEqual32:
+		case ValueOpcode::SGreaterThan32:
+		case ValueOpcode::UGreaterThan32:
+		case ValueOpcode::UGreaterThan64:
+		case ValueOpcode::INotEqual32:
+		case ValueOpcode::INotEqual64:
+		case ValueOpcode::SGreaterThanEqual32:
+		case ValueOpcode::UGreaterThanEqual32:
+		case ValueOpcode::FPOrdEqual32:
+		case ValueOpcode::FPOrdEqual64:
+		case ValueOpcode::FPOrdLessThanEqual64:
+		case ValueOpcode::FPOrdGreaterThanEqual64:
+		case ValueOpcode::FPOrdNotEqual64:
+		case ValueOpcode::FPOrdLessThan64:
+		case ValueOpcode::FPOrdGreaterThan64:
+		case ValueOpcode::FPUnordEqual64:
+		case ValueOpcode::FPUnordNotEqual64:
+		case ValueOpcode::FPUnordLessThan64:
+		case ValueOpcode::FPUnordGreaterThan64:
+		case ValueOpcode::FPUnordLessThanEqual64:
+		case ValueOpcode::FPUnordGreaterThanEqual64:
+		case ValueOpcode::FPUnordEqual32:
+		case ValueOpcode::FPOrdNotEqual32:
+		case ValueOpcode::FPUnordNotEqual32:
+		case ValueOpcode::FPOrdLessThan32:
+		case ValueOpcode::FPUnordLessThan32:
+		case ValueOpcode::FPOrdGreaterThan32:
+		case ValueOpcode::FPUnordGreaterThan32:
+		case ValueOpcode::FPOrdLessThanEqual32:
+		case ValueOpcode::FPUnordLessThanEqual32:
+		case ValueOpcode::FPOrdGreaterThanEqual32:
+		case ValueOpcode::FPUnordGreaterThanEqual32:
+		case ValueOpcode::FPIsNan32:
+		case ValueOpcode::FPIsNan64:
+		case ValueOpcode::FPCmpClass32:
+		case ValueOpcode::FPCmpClass16:
+		case ValueOpcode::FPAdd32:
+		case ValueOpcode::FPFma32:
+		case ValueOpcode::FPMad32:
+		case ValueOpcode::FPAdd64:
+		case ValueOpcode::FPMul64:
+		case ValueOpcode::FPFma64:
+		case ValueOpcode::FPRecip64:
+		case ValueOpcode::FPMin32:
+		case ValueOpcode::FPMax32:
+		case ValueOpcode::FPMin64:
+		case ValueOpcode::FPMax64:
+		case ValueOpcode::FPMinTri32:
+		case ValueOpcode::FPMaxTri32:
+		case ValueOpcode::FPMedTri32:
+		case ValueOpcode::FPRecip32:
+		case ValueOpcode::FPRecipIFlag32:
+		case ValueOpcode::FPRecipSqrt32:
+		case ValueOpcode::FPSqrt:
+		case ValueOpcode::FPSin:
+		case ValueOpcode::FPCos:
+		case ValueOpcode::FPExp2:
+		case ValueOpcode::FPLog2:
+		case ValueOpcode::FPLdexp:
+		case ValueOpcode::FPRoundEven32:
+		case ValueOpcode::FPFloor32:
+		case ValueOpcode::FPCeil32:
+		case ValueOpcode::FPTrunc32:
+		case ValueOpcode::FPFloor64:
+		case ValueOpcode::FPCeil64:
+		case ValueOpcode::FPTrunc64:
+		case ValueOpcode::FPFract32:
+		case ValueOpcode::FPFract64: return true;
+		default: return false;
+	}
+}
+
+std::optional<std::vector<uint64_t>> CommonExpressionKey(const IR::Inst& inst) {
+	if (!IsCommonable(inst.GetOpcode())) return std::nullopt;
+	std::vector<uint64_t> key;
+	key.reserve(1u + inst.NumArgs() * 2u);
+	key.push_back(static_cast<uint64_t>(inst.GetOpcode()));
+	key.push_back(inst.Flags<uint64_t>());
+	for (size_t i = 0; i < inst.NumArgs(); ++i) {
+		const auto value = inst.Arg(i);
+		const auto type  = value.GetType();
+		key.push_back(static_cast<uint64_t>(type));
+		if (const auto* definition = value.TryInstruction(); definition != nullptr) {
+			key.push_back(reinterpret_cast<uintptr_t>(definition));
+			continue;
+		}
+		switch (type) {
+			case IR::Type::Void: key.push_back(0); break;
+			case IR::Type::ScalarReg: key.push_back(IR::RegIndex(value.ScalarRegister())); break;
+			case IR::Type::VectorReg: key.push_back(IR::RegIndex(value.VectorRegister())); break;
+			case IR::Type::U1: key.push_back(value.U1() ? 1u : 0u); break;
+			case IR::Type::U8: key.push_back(value.U8()); break;
+			case IR::Type::U16: key.push_back(value.U16()); break;
+			case IR::Type::U32: key.push_back(value.U32()); break;
+			case IR::Type::U64: key.push_back(value.U64()); break;
+			case IR::Type::F16: key.push_back(value.F16Bits()); break;
+			case IR::Type::F32: key.push_back(std::bit_cast<uint32_t>(value.F32Value())); break;
+			default: return std::nullopt;
+		}
+	}
+	return key;
+}
+
+struct CommonExpressionKeyHash {
+	size_t operator()(const std::vector<uint64_t>& key) const {
+		size_t hash = 0xcbf29ce484222325ull;
+		for (const auto word: key) {
+			hash ^= std::hash<uint64_t> {}(word);
+			hash *= 0x100000001b3ull;
+		}
+		return hash;
+	}
+};
+
+size_t EliminateCommonSubexpressions(IR::Program& program) {
+	const auto& blocks = program.blocks;
+	const size_t count = blocks.size();
+	// The global data-flow walk is expensive on small shaders and has little opportunity to
+	// recover its cost there. Reserve it for programs large enough to dominate compile time.
+	if (count < 128u) return 0;
+	const size_t words = (count + 63u) / 64u;
+	const auto   set_bit = [](std::vector<uint64_t>& bits, size_t bit) {
+		bits[bit / 64u] |= uint64_t {1} << (bit % 64u);
+	};
+	const auto has_bit = [](const std::vector<uint64_t>& bits, size_t bit) {
+		return (bits[bit / 64u] & (uint64_t {1} << (bit % 64u))) != 0;
+	};
+	std::unordered_map<const IR::Block*, size_t> indices;
+	indices.reserve(count);
+	for (size_t i = 0; i < count; ++i) indices.emplace(blocks[i], i);
+	std::vector<std::vector<uint64_t>> dominators(count, std::vector<uint64_t>(words, ~uint64_t {0}));
+	for (size_t i = 1; i < count; ++i) {
+		const auto used = count % 64u;
+		if (used != 0u) dominators[i].back() &= (uint64_t {1} << used) - 1u;
+	}
+	std::ranges::fill(dominators[0], 0u);
+	set_bit(dominators[0], 0);
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (size_t i = 1; i < count; ++i) {
+			const auto predecessors = blocks[i]->ImmPredecessors();
+			std::vector<uint64_t> next(words, ~uint64_t {0});
+			if (predecessors.empty()) {
+				std::ranges::fill(next, 0u);
+			} else {
+				for (size_t p = 0; p < words; ++p) {
+					for (const auto* predecessor: predecessors) {
+						const auto found = indices.find(predecessor);
+						if (found == indices.end()) return 0;
+						next[p] &= dominators[found->second][p];
+					}
+				}
+			}
+			set_bit(next, i);
+			if (next != dominators[i]) {
+				dominators[i] = std::move(next);
+				changed       = true;
+			}
+		}
+	}
+	std::vector<size_t> depth(count);
+	for (size_t i = 0; i < count; ++i)
+		for (size_t d = 0; d < count; ++d) depth[i] += has_bit(dominators[i], d);
+	struct Occurrence {
+		size_t    block;
+		size_t    order;
+		IR::Inst* inst;
+	};
+	// Keys hold addresses, so the map's order changes between runs. Visiting the groups by first
+	// occurrence keeps the output the same.
+	std::vector<std::vector<Occurrence>>                                          groups;
+	std::unordered_map<std::vector<uint64_t>, size_t, CommonExpressionKeyHash> group_indices;
+	for (size_t block = 0; block < count; ++block) {
+		size_t order = 0;
+		for (auto& inst: blocks[block]->Instructions()) {
+			if (auto key = CommonExpressionKey(inst); key.has_value()) {
+				const auto [group, inserted] =
+				    group_indices.try_emplace(std::move(*key), groups.size());
+				if (inserted) groups.emplace_back();
+				groups[group->second].push_back({block, order, &inst});
+			}
+			++order;
+		}
+	}
+	std::unordered_set<IR::Inst*> protected_values;
+	const auto protect = [&](IR::Value value) {
+		if (auto* inst = value.TryInstruction(); inst != nullptr) protected_values.insert(inst);
+	};
+	for (const auto* block: blocks) {
+		protect(block->condition);
+		protect(block->indirect_target);
+	}
+	for (const auto& write: program.scalar_writes) protect(write.value);
+	std::unordered_map<IR::Inst*, IR::Inst*> replacements;
+	const auto root = [&](IR::Inst* inst) {
+		for (;;) {
+			const auto found = replacements.find(inst);
+			if (found == replacements.end()) break;
+			inst = found->second;
+		}
+		return inst;
+	};
+	size_t eliminated = 0;
+	for (auto& occurrences: groups) {
+		std::ranges::sort(occurrences, [&](const Occurrence& a, const Occurrence& b) {
+			return depth[a.block] != depth[b.block] ? depth[a.block] < depth[b.block]
+			                                        : a.block != b.block ? a.block < b.block
+			                                                             : a.order < b.order;
+		});
+		for (size_t i = 0; i < occurrences.size(); ++i) {
+			auto& current = occurrences[i];
+			if (protected_values.contains(current.inst)) continue;
+			IR::Inst* best = nullptr;
+			size_t    best_depth = 0;
+			for (size_t j = 0; j < i; ++j) {
+				auto& candidate = occurrences[j];
+				if (candidate.block == current.block) {
+					if (candidate.order >= current.order) continue;
+				} else if (!has_bit(dominators[current.block], candidate.block)) {
+					continue;
+				}
+				if (best == nullptr || depth[candidate.block] > best_depth) {
+					best       = root(candidate.inst);
+					best_depth = depth[candidate.block];
+				}
+			}
+			if (best != nullptr && best != current.inst) {
+				current.inst->ReplaceUsesWith(IR::Value(best), false);
+				replacements.emplace(current.inst, best);
+				++eliminated;
+			}
+		}
+	}
+	// Expressions repeated only in sibling blocks have no existing definition that dominates
+	// every use. Hoist those pure operations to their nearest common dominator when all operands
+	// are already available there.
+	for (const auto& occurrences: groups) {
+		std::vector<const Occurrence*> active;
+		for (const auto& occurrence: occurrences) {
+			if (occurrence.inst->GetOpcode() != IR::ValueOpcode::Void) active.push_back(&occurrence);
+		}
+		if (active.size() < 2u) continue;
+		if (std::ranges::any_of(active, [&](const Occurrence* occurrence) {
+			    return protected_values.contains(occurrence->inst);
+		    })) {
+			continue;
+		}
+		std::vector<uint64_t> common = dominators[active.front()->block];
+		for (size_t i = 1; i < active.size(); ++i) {
+			for (size_t word = 0; word < words; ++word)
+				common[word] &= dominators[active[i]->block][word];
+		}
+		size_t common_block = count;
+		for (size_t candidate = 0; candidate < count; ++candidate) {
+			if (has_bit(common, candidate) &&
+			    (common_block == count || depth[candidate] > depth[common_block])) {
+				common_block = candidate;
+			}
+		}
+		if (common_block == count ||
+		    std::ranges::any_of(active, [&](const Occurrence* occurrence) {
+			    return occurrence->block == common_block;
+		    })) {
+			continue;
+		}
+		const auto& source = *active.front()->inst;
+		bool        operands_dominate = true;
+		for (size_t arg = 0; arg < source.NumArgs(); ++arg) {
+			const auto* definition = source.Arg(arg).TryInstruction();
+			if (definition == nullptr) continue;
+			const auto parent = indices.find(definition->Parent());
+			if (parent == indices.end() || !has_bit(dominators[common_block], parent->second)) {
+				operands_dominate = false;
+				break;
+			}
+		}
+		if (!operands_dominate) continue;
+		auto& hoisted = blocks[common_block]->Instructions().emplace_back(
+		    source.GetOpcode(), source.Flags<uint64_t>());
+		hoisted.SetParent(blocks[common_block]);
+		for (size_t arg = 0; arg < source.NumArgs(); ++arg) hoisted.SetArg(arg, source.Arg(arg));
+		for (const auto* occurrence: active) {
+			occurrence->inst->ReplaceUsesWith(IR::Value(&hoisted), false);
+			replacements.emplace(occurrence->inst, &hoisted);
+			++eliminated;
+		}
+	}
+	return eliminated;
 }
 
 void LogDispatcherFallback(const CompileOptions& options, const CFG::Graph& cfg, const char* phase) {
@@ -592,7 +977,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	     static_cast<uint64_t>(ir.blocks.size()), phase_ms());
 	IR::RewriteToSsa(ir.blocks);
 	const auto simplify = [&ir] {
-		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size, false);
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
 	};
@@ -605,6 +990,11 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	}
 	// Cleanup also exposes profitable folds by removing dead predicate consumers.
 	simplify();
+	if (const auto removed = EliminateCommonSubexpressions(ir); removed != 0u) {
+		LOGF("ShaderRecompiler %s common-subexpression elimination: removed=%zu\n", stage,
+		     removed);
+		simplify();
+	}
 	if (decoded.has_swap_pc) {
 		// Leaf returns are resolved CFG edges; native PC values must not escape into GPU data.
 		for (const auto* block: ir.blocks)
@@ -612,6 +1002,11 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 				EXIT_NOT_IMPLEMENTED(inst.GetOpcode() == IR::ValueOpcode::GetShaderBase);
 	}
 	LowerTessellationMemory(ir, options);
+	if (const auto removed = EliminateCommonSubexpressions(ir); removed != 0u) {
+		LOGF("ShaderRecompiler %s post-lowering common-subexpression elimination: removed=%zu\n",
+		     stage, removed);
+		simplify();
+	}
 	std::string cfg_dump;
 	if (options.dump_ir) {
 		cfg_dump = CFG::GraphToString(cfg);
@@ -634,6 +1029,26 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	const auto emit_begin = std::chrono::steady_clock::now();
 	auto& ir = translated.program;
 	const auto* stage = StageName(ir.stage);
+	const bool trace_constant_propagation = std::getenv("KYTY_CONSTANT_PROPAGATION_TRACE") != nullptr;
+	const auto trace_thread = trace_constant_propagation
+	                              ? std::hash<std::thread::id> {}(std::this_thread::get_id())
+	                              : 0u;
+	const auto run_constant_propagation = [&](const char* phase) {
+		if (trace_constant_propagation) {
+			std::fprintf(stderr, "constant propagation: thread=%llu shader=%016llx stage=%s phase=%s begin blocks=%zu\n",
+			             static_cast<unsigned long long>(trace_thread),
+			             static_cast<unsigned long long>(ir.shader_hash), stage, phase, ir.blocks.size());
+		}
+		const auto start = std::chrono::steady_clock::now();
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		if (trace_constant_propagation) {
+			std::fprintf(stderr, "constant propagation: thread=%llu shader=%016llx stage=%s phase=%s end elapsed_ms=%lld\n",
+			             static_cast<unsigned long long>(trace_thread),
+			             static_cast<unsigned long long>(ir.shader_hash), stage, phase,
+			             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			                                         std::chrono::steady_clock::now() - start).count()));
+		}
+	};
 	IR::ApplyResourceSpecialization(ir, specialization);
 	// The resource plan owns host descriptor evaluation now. Keep only dependencies consumed
 	// by GPU memory operations; bound descriptor dwords must not retain shader instructions.
@@ -673,6 +1088,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 	ir.value_storage.clear();
+	run_constant_propagation("post-specialization");
 	IR::RemoveIdentities(ir);
 	IR::EliminateDeadCode(ir.blocks);
 	if (options.profile->ray_query) {
@@ -680,6 +1096,52 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			LOGF("ShaderRecompiler %s ray query traversals: hash=0x%016" PRIx64 " loops=%u\n",
 			     stage, ir.shader_hash, traced);
 		}
+	}
+	const auto* workgroup   = ShaderWorkgroupInput(ir.stage, options.input_info);
+	auto        can_single_lane = [&]() {
+        if (workgroup == nullptr || ir.wave_size != 64u || workgroup->host_subgroup_size != 32u) {
+            return true;
+        }
+        if (ir.stage != ShaderType::Compute || ir.info.uses_lds) {
+            return false;
+        }
+        for (const auto* block: ir.blocks) {
+            for (const auto& inst: *block) {
+                if (IR::SharedAccessOf(inst.GetOpcode()) != IR::SharedAccess::None) {
+                    return false;
+                }
+                switch (inst.GetOpcode()) {
+                    case IR::ValueOpcode::StoreCompletion:
+                    case IR::ValueOpcode::Ballot:
+                    case IR::ValueOpcode::LiveMask:
+                    case IR::ValueOpcode::SubgroupReduceU32:
+                    case IR::ValueOpcode::DppMoveU32:
+                    case IR::ValueOpcode::DppUpdateU32:
+                    case IR::ValueOpcode::ReadFirstLane:
+                    case IR::ValueOpcode::ReadLane:
+                    case IR::ValueOpcode::WriteLane:
+                    case IR::ValueOpcode::SwizzleU32:
+                    case IR::ValueOpcode::Permlane16U32:
+                    case IR::ValueOpcode::PermuteU32:
+                    case IR::ValueOpcode::BpermuteU32:
+                    case IR::ValueOpcode::LaneId: return false;
+                    case IR::ValueOpcode::ConditionRef:
+                        if (inst.Flags<CFG::BranchCondition>() !=
+                            CFG::BranchCondition::ScalarInstruction) {
+                            return false;
+                        }
+                        break;
+                    default: break;
+                }
+            }
+        }
+        return true;
+	};
+	const bool single_lane = can_single_lane();
+	if (IR::LowerDivergentExecRegions(ir, single_lane)) {
+		run_constant_propagation("post-divergent-lowering");
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
 	}
 
 	IR::CollectShaderInfo(ir, options.input_info);

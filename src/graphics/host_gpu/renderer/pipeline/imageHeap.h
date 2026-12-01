@@ -2,12 +2,14 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGEHEAP_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/cache/keptTable.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,6 +21,7 @@ class CommandBuffer;
 class PageManager;
 class RenderContext;
 class RenderExecutor;
+class StreamBuffer;
 struct ImageHeapTestAccess;
 
 // Guest image tables that shaders index by GPU-computed offsets, kept resident in one bindless
@@ -41,10 +44,24 @@ public:
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
 	// Image discovery: resolves new elements and rediscovers changed images.
 	void Rebind(RenderExecutor& executor);
-	// Recording: uploads slots, moves resident images to their read layout and binds the array.
+	// Whether enough is unpublished that work which does not use the heap should publish it. A
+	// program can acquire views without using the heap: a table with no images leaves its flag
+	// unset. Forgets views with nothing to upload, so only changes count. The limits ask for a
+	// Publish but do not cap what one acquisition adds. Linear in the views acquired since the
+	// last call or Publish, plus those it kept.
+	[[nodiscard]] bool ShouldPublish();
+	// After Rebind: uploads the acquired views, retires released elements and returns images to
+	// their read layout. Commit does this too; work that is dropped instead needs it as well, or
+	// its changes pile up. Records transfers and barriers, so it must be outside rendering.
+	void Publish(CommandBuffer& buffer);
+	// Recording: publishes and binds the array.
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
 	// CPU write fault, on any thread.
 	void InvalidateMemory(uint64_t address, uint64_t size);
+	// The GPU wrote the range, or its GPU-written bytes were downloaded; on the GPU thread.
+	void NoteMetadataWrite(uint64_t address, uint64_t size);
+	// The same for sorted and disjoint ranges, in O(watched pages * log ranges).
+	void NoteMetadataWrites(std::span<const BufferWrite> writes);
 	void UnmapMemory(uint64_t address, uint64_t size);
 	// At a suspend point.
 	void RunGarbageCollector();
@@ -66,16 +83,25 @@ private:
 	// A stale element's slots move to a new element of its descriptor, a buried one's to null.
 	enum class State : uint8_t { Live, Stale, Buried };
 
-	struct Element {
-		Key      key;
-		ImageId  image;
-		uint64_t serial = 0; // Image::serial of image.
-		uint32_t kind   = 0;
-		uint32_t refs   = 0; // Slots of all views that select it.
-		State    state  = State::Live;
+	struct Memory;
+	struct View;
+
+	struct SlotRef {
+		View*    view = nullptr;
+		uint32_t slot = 0;
+
+		bool operator==(const SlotRef&) const = default;
 	};
 
-	struct Memory;
+	struct Element {
+		Key                  key;
+		ImageId              image;
+		uint64_t             serial = 0; // Image::serial of image.
+		uint32_t             kind   = 0;
+		uint32_t             refs   = 0; // Slots of all views that select it.
+		State                state  = State::Live;
+		std::vector<SlotRef> owners; // View slots currently selecting this element.
+	};
 
 	struct View {
 		Memory&                      memory;
@@ -113,10 +139,13 @@ private:
 	void     Drop(Memory& memory);
 	void     UpdateProbes(View& view, uint64_t begin, uint64_t end);
 	void     UpdateProbe(View& view, uint64_t probe);
+	void     RemoveOwner(uint32_t index, View* view, uint32_t slot);
 	void     Assign(View& view, size_t slot, uint32_t entry);
 	uint32_t Intern(View& view, uint32_t kind, const Key& key);
 	void     Release(uint32_t entry);
 	void     Retire();
+	void     Upload(CommandBuffer& buffer, StreamBuffer& stream, Buffer& target,
+	                std::span<const uint32_t> slots, uint64_t target_offset);
 	void     Mark(uint32_t index, State state);
 	template <typename Fn>
 	bool     ForEachChanged(Fn&& fn);
@@ -131,7 +160,7 @@ private:
 	PageManager&                         m_page_manager;
 	std::mutex                           m_mutex; // Fault-visible Memory state and m_memories.
 	std::vector<std::unique_ptr<Memory>> m_memories;
-	std::vector<View*>                   m_active; // Acquired since the last commit.
+	std::vector<View*>                   m_active; // Acquired since the last Publish, less forgotten.
 	uint64_t                             m_draw         = 1;
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
 	std::vector<ShaderRecompiler::IR::ImageResource>  m_profiles;
@@ -139,11 +168,20 @@ private:
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;
 	std::vector<uint32_t>                             m_free;
 	std::vector<uint32_t>                             m_pending;  // Not yet resolved.
+	std::vector<uint32_t>                             m_marked;   // Marked Stale/Buried awaiting Repoint.
 	std::vector<uint32_t>                             m_released; // Unselected after the upload.
 	std::vector<uint32_t>                             m_held; // Another extent holds the address.
 	std::vector<uint32_t>                             m_dcc;  // Metadata clears apply per draw.
 	std::vector<std::pair<uint64_t, ImageId>>         m_away; // Serial, image: not read layout.
 	uint64_t                                          m_held_serial = 0; // Image::serials.
+	// DCC elements are re-resolved when their metadata may have changed: a watched metadata
+	// page was written by the guest or the GPU, an image was created, or a frame began.
+	void WatchDccMetadata(const std::vector<GuestRange>& ranges, bool replace);
+	std::unordered_map<uint64_t, uint8_t>             m_dcc_pages; // Page: unwatched since a write.
+	std::atomic<bool>                                 m_dcc_dirty {true};
+	uint64_t                                          m_dcc_serial = 0; // Image::serials.
+	uint64_t                                          m_frame      = 0; // Suspend points.
+	uint64_t                                          m_dcc_frame  = ~uint64_t {0};
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.
 	std::vector<std::pair<size_t, size_t>>            m_runs;
 	std::vector<uint32_t>                             m_scratch;

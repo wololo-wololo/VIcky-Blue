@@ -106,6 +106,39 @@ Known state:
 - The black loading phase before the intro now takes about 35 s instead of about 3 min: guest
   memory unmaps no longer wait for the display flip on the GPU thread
   ([#41](https://github.com/wololo-wololo/VIcky-Blue/issues/41)).
+- The intro still freezes, for up to about a minute on a first visit. In the last test run most of
+  the longest freeze was compute pipelines built on the render thread because their dispatches
+  could not be skipped; other freezes are not explained yet. Some recent changes for this have
+  only been tested outside the title
+  ([#25](https://github.com/wololo-wololo/VIcky-Blue/issues/25), [#55](https://github.com/wololo-wololo/VIcky-Blue/issues/55)).
+  - Temporary workaround: draws, and dispatches that write nothing but non-integer images, are
+    skipped while their modules or pipelines build in the background. This can leave out real
+    work, such as a texture that is written only once. `KYTY_ASYNC_GRAPHICS=0` and
+    `KYTY_ASYNC_COMPUTE=0` make them wait instead, with longer freezes.
+    Reading through DMA or the image heap no longer keeps such a dispatch from being skipped.
+    After a skipped DMA read, a later shader can be the first to read a page that is not cached
+    yet, as zero. `KYTY_SKIP_DMA_HEAP=0` makes dispatches that use either wait again.
+    Tracked in [#62](https://github.com/wololo-wololo/VIcky-Blue/issues/62).
+  - With `--shader-cache`, a store from another recompiler build is rebuilt in the background from
+    saved recipes while the title runs. With fast and async builds (the defaults), start-up no
+    longer compiles stored pipelines that the driver cache lacks. They are built in the
+    background, and a dispatch that cannot be skipped still waits for its own.
+    The store is now decoded on all warm-up threads: loading a 344 MB store took about 11 s
+    instead of 42 s (not a controlled comparison).
+- Graphics memory outside the emulator's own allocations no longer keeps growing in the intro.
+  Descriptor sets with thousands of descriptors now have their own pools, and each set is reused
+  once the GPU has finished with it. In two runs with and two without the change, it rose by 0 and
+  42 MiB instead of 1,231 and 729 MiB over the same number of memory log lines. The intro can still
+  run out of system memory on the 32 GB test PC: a low-memory guard ended both runs without the
+  change and one of the two with it. The other one stayed open for its full 300 s, but was probably
+  frozen for about the last 30 s. Its cost in speed is not measured well enough yet
+  ([#25](https://github.com/wololo-wololo/VIcky-Blue/issues/25)).
+- The first cutscene still runs at about 1 FPS in heavy scenes. Compute dispatches with a written
+  table of up to 131,072 buffers now reuse its bindings while its descriptors are unchanged: each
+  takes about 6 ms instead of 19 ms. All their side effects still happen on every dispatch. In a
+  test of eight runs, one of which gave no data, the rest of the work did not get slower. This alone
+  does not make the cutscene smooth
+  ([#25](https://github.com/wololo-wololo/VIcky-Blue/issues/25)).
 - Objects no longer pop in and out in the intro and the cell. Deleting an unknown voice port used to
   succeed; the title treats that success as a reason to keep only a random half, quarter or eighth
   of its scene list each frame. Fixed for

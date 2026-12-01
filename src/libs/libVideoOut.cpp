@@ -33,7 +33,6 @@ LIB_DEFINE(InitVideoOut_1) {
 	LIB_FUNC("zgXifHT9ErY", VideoOut::VideoOutIsFlipPending);
 	LIB_FUNC("1FZBKy8HeNU", VideoOut::VideoOutGetVblankStatus);
 	LIB_FUNC("MTxxrOCeSig", VideoOut::VideoOutSetWindowModeMargins);
-	LIB_FUNC("pA8xxaySl7A", VideoOut::VideoOutSetGlobalBlendSpace);
 	LIB_FUNC("kmSe30JTs+E", VideoOut::VideoOutAddOutputModeEvent);
 	LIB_FUNC("U2JJtSqNKZI", VideoOut::VideoOutGetEventId);
 	LIB_FUNC("rWUTcKdkUzQ", VideoOut::VideoOutGetEventData);
@@ -50,6 +49,7 @@ LIB_DEFINE(InitVideoOut_1) {
 	LIB_FUNC("DYhhWbJSeRg", VideoOut::VideoOutColorSettingsSetGamma);
 	LIB_FUNC("pv9CI5VC+R0", VideoOut::VideoOutAdjustColor);
 	LIB_FUNC("w7Ipp9Xl7hg", VideoOut::VideoOutAllowOutputResolutionWqhdDetection);
+	LIB_FUNC("pA8xxaySl7A", VideoOut::VideoOutSetGlobalBlendSpace);
 }
 
 } // namespace LibGen5

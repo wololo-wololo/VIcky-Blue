@@ -13,6 +13,7 @@
 #include <fstream>
 #include <map>
 #include <sched.h>
+#include <sys/resource.h>
 #include <string>
 
 struct CoreReservation {
@@ -235,6 +236,15 @@ int Thread::ReserveCoreForCurrentThread() {
 	                                                                                   : -1;
 #else
 	return -1;
+#endif
+}
+
+void Thread::LowerCurrentThreadPriority() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#elif defined(__linux__)
+	// On Linux the nice value is per thread.
+	setpriority(PRIO_PROCESS, 0, 10);
 #endif
 }
 

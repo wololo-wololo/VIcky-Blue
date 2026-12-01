@@ -5,6 +5,9 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
+#include <algorithm>
+#include <vector>
+
 namespace Libs::Graphics {
 namespace {
 
@@ -29,24 +32,82 @@ DescriptorHeap::~DescriptorHeap() {
 		m_master_semaphore.Wait(tick);
 		m_graphics.device.destroyDescriptorPool(pool, nullptr);
 	}
+	for (const auto& [layout, sets]: m_large_sets) {
+		for (const auto& large: sets) {
+			m_master_semaphore.Wait(large.tick);
+			m_graphics.device.destroyDescriptorPool(large.pool, nullptr);
+		}
+	}
 }
 
-vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
+vk::DescriptorSet DescriptorHeap::CommitLarge(vk::DescriptorSetLayout                  layout,
+                                              std::span<const vk::WriteDescriptorSet> writes) {
+	auto& sets = m_large_sets[layout];
+	if (!sets.empty()) {
+		auto large = sets.front();
+		if (!m_master_semaphore.IsFree(large.tick)) {
+			m_master_semaphore.Refresh();
+		}
+		if (m_master_semaphore.IsFree(large.tick)) {
+			large.tick = m_master_semaphore.CurrentTick();
+			sets.pop_front();
+			sets.push_back(large);
+			return large.set;
+		}
+	}
+
+	std::vector<vk::DescriptorPoolSize> sizes;
+	sizes.reserve(writes.size());
+	for (const auto& write: writes) {
+		if (write.descriptorCount != 0) {
+			sizes.emplace_back(write.descriptorType, write.descriptorCount);
+		}
+	}
+	LargeSet                     large;
+	vk::DescriptorPoolCreateInfo create {};
+	create.maxSets       = 1;
+	create.poolSizeCount = static_cast<uint32_t>(sizes.size());
+	create.pPoolSizes    = sizes.data();
+	EXIT_IF(m_graphics.device.createDescriptorPool(&create, nullptr, &large.pool) !=
+	        vk::Result::eSuccess);
+	vk::DescriptorSetAllocateInfo allocate {};
+	allocate.descriptorPool     = large.pool;
+	allocate.descriptorSetCount = 1;
+	allocate.pSetLayouts        = &layout;
+	EXIT_IF(m_graphics.device.allocateDescriptorSets(&allocate, &large.set) !=
+	        vk::Result::eSuccess);
+	large.tick = m_master_semaphore.CurrentTick();
+	sets.push_back(large);
+	m_large_set_count++;
+	return large.set;
+}
+
+vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout                  layout,
+                                         std::span<const vk::WriteDescriptorSet> writes) {
 	KYTY_PROFILER_FUNCTION();
+	uint32_t descriptor_count = 0;
+	for (const auto& write: writes) {
+		descriptor_count += write.descriptorCount;
+	}
+	if (descriptor_count >= LargeSetDescriptors) {
+		return CommitLarge(layout, writes);
+	}
 	auto& batch = m_sets[layout];
 	if (batch.size != 0) {
 		return batch.sets[--batch.size];
 	}
 
+	const auto batch_size = std::clamp(MaxBatchDescriptors / std::max(descriptor_count, 1u), 1u,
+	                                   DescriptorSetBatch);
 	std::array<vk::DescriptorSetLayout, DescriptorSetBatch> layouts;
 	layouts.fill(layout);
 	vk::DescriptorSetAllocateInfo allocate {};
 	allocate.descriptorPool     = m_current_pool;
-	allocate.descriptorSetCount = DescriptorSetBatch;
+	allocate.descriptorSetCount = batch_size;
 	allocate.pSetLayouts        = layouts.data();
 	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, batch.sets.data());
 	if (result == vk::Result::eSuccess) {
-		batch.size = DescriptorSetBatch;
+		batch.size = batch_size;
 		return batch.sets[--batch.size];
 	}
 	EXIT_IF(result != vk::Result::eErrorOutOfPoolMemory &&
@@ -55,7 +116,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	// A failed multi-set allocation can leave a pool unable to allocate even one set until it is
 	// reset, so the rest of this pool and a fresh one are filled one set per call.
 	const auto fill = [&](Batch& target) {
-		while (target.size < DescriptorSetBatch &&
+		while (target.size < batch_size &&
 		       m_graphics.device.allocateDescriptorSets(&allocate, &target.sets[target.size]) ==
 		           vk::Result::eSuccess) {
 			target.size++;

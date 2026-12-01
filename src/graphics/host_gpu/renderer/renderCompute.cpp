@@ -30,12 +30,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <mutex>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -231,6 +235,29 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
 }
 
+// True if the dispatch is skipped because its pipeline is still building (see GetSkipBlockers).
+// Pages near the DMA bases it is known to read are cached all the same, for the shaders after it.
+// If it uses the image heap, its changes are published as a recorded dispatch would do. If not,
+// those left by it or by earlier work are published once enough have built up.
+static bool SkipWhileBuilding(RenderExecutor& executor, RenderContext& context,
+                              CommandBuffer& buffer, const ShaderStageRuntime& stage) {
+	auto&       cache = context.GetPipelineCache();
+	const auto& info  = stage.module->info.info;
+	if (!cache.AsyncCompute() || GetSkipBlockers(stage) != 0u ||
+	    cache.ComputePipelineReady(*stage.module)) {
+		return false;
+	}
+	auto&      heap    = context.GetImageHeap();
+	const bool publish = info.uses_image_heap || heap.ShouldPublish();
+	if (info.uses_dma || publish) buffer.EndRendering();
+	if (info.uses_dma) CacheDmaBases(context, stage);
+	if (publish) {
+		heap.Rebind(executor);
+		heap.Publish(buffer);
+	}
+	return true;
+}
+
 // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
 // scalar data.
 static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,
@@ -282,6 +309,63 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 		       return image.written &&
 			          image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
 	       });
+}
+
+// Debug aid: KYTY_RT_AB=<seconds> skips the dispatches that trace rays in every other window of
+// that length, to measure what dropping them saves in one run. It logs each such shader once with
+// the outputs it loses, and for each window the guest flips, the candidate dispatches and the
+// builds that finished. Compare neighbouring windows without builds. Both kinds build pipelines,
+// but guest BVH builds still run in skipped windows, and host mirrors can expire there and make the
+// next traced window slower. Skipping breaks the picture, and stale counts or indirect arguments
+// can change later work or hang the GPU. A window ends at the first dispatch after its time.
+// Called under the render lock; off by default.
+static bool SkipRayTracing(const ShaderStageRuntime& stage) {
+	const auto& program = stage.module->info;
+	using Clock = std::chrono::steady_clock;
+	static const int seconds = [] {
+		const char* text = std::getenv("KYTY_RT_AB");
+		return text != nullptr ? std::atoi(text) : 0;
+	}();
+	if (seconds <= 0) return false;
+	using Common::DebugCounters::Built;
+	static std::unordered_set<uint64_t> shaders;
+	static Clock::time_point            start {};
+	static uint64_t                     flips = 0, builds = 0, candidates = 0, all = 0;
+	static bool                         skip  = false;
+	const auto                          now   = Clock::now();
+	const auto                          total = Common::DebugCounters::Get(Built::Flips);
+	const auto                          built = Common::DebugCounters::Get(Built::Modules) +
+	                   Common::DebugCounters::Get(Built::Pipelines);
+	if (start == Clock::time_point {}) {
+		start  = now;
+		flips  = total;
+		builds = built;
+	} else if (now - start >= std::chrono::seconds(seconds)) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "KYTY_RT_AB: rays {} for {:.1f} s: {} flips, {} ray tracing of {} dispatches, {} builds\n",
+		    skip ? "skipped" : "traced", std::chrono::duration<double>(now - start).count(),
+		    total - flips, candidates, all, built - builds));
+		start      = now;
+		flips      = total;
+		builds     = built;
+		candidates = all = 0;
+		skip             = !skip;
+	}
+	all++;
+	if (!program.info.bvh && !program.info.bvh8 && !program.info.ray_query) return false;
+	candidates++;
+	if (shaders.insert(program.shader_hash).second) {
+		const bool integer_images = std::ranges::any_of(program.info.images, [](const auto& image) {
+			return image.atomic || image.atomic64 ||
+			       (image.written &&
+			        image.numeric_class != Prospero::TextureNumericClass::Float);
+		});
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "KYTY_RT_AB: ray tracing shader 0x{:016x}: buffer writes {}, GDS {}, integer images {}\n",
+		    program.shader_hash, HasShaderBufferWrites(stage), program.info.uses_gds,
+		    integer_images));
+	}
+	return skip;
 }
 
 // Debug aid: with KYTY_GPU_FAULT_TRACE set, every compute dispatch is named on stderr and then
@@ -342,23 +426,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& cs_regs = sh_ctx.GetCs();
 
-	ShaderComputeInputInfo input_info {};
-	input_info.async_compute = async_compute;
 	const bool use_thread_dimensions =
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
-	input_info.dispatch_thread_dimensions = use_thread_dimensions;
-	input_info.workgroup_counts[0]        = thread_group_x;
-	input_info.workgroup_counts[1]        = thread_group_y;
-	input_info.workgroup_counts[2]        = thread_group_z;
-	if (use_thread_dimensions) {
-		const uint32_t group_sizes[] = {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
-		                                cs_regs.cs_regs.num_thread_z};
-		for (uint32_t axis = 0; axis < 3u; ++axis) {
-			const auto size = std::max(group_sizes[axis], 1u);
-			const auto threads = input_info.workgroup_counts[axis];
-			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
-		}
-	}
+	auto input_info = MakeDirectComputeInputInfo(
+	    cs_regs.cs_regs, {thread_group_x, thread_group_y, thread_group_z}, mode, async_compute);
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
 	if (use_thread_dimensions) {
@@ -383,8 +454,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		thread_group_z = input_info.workgroup_counts[2];
 	}
 
+	if (SkipWhileBuilding(*this, m_context, buffer, input_info.stage)) {
+		ResetBindings();
+		return;
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	if (SkipRayTracing(input_info.stage)) {
+		ResetBindings();
+		return;
+	}
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -527,8 +606,16 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (SkipWhileBuilding(*this, m_context, buffer, input_info.stage)) {
+		ResetBindings();
+		return;
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	if (SkipRayTracing(input_info.stage)) {
+		ResetBindings();
+		return;
+	}
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
